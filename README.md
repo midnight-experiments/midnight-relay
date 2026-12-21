@@ -38,7 +38,7 @@ All bodies are JSON. A transaction is hex-encoded bytes.
 - The relay answers with these error codes:
   - `400`: the bytes are not a proved, unbound (or for `/submit`, finalized) ledger-9 transaction. Nothing is spent.
   - `401`: the bearer token is missing or wrong.
-  - `403`: the `Origin` is not in `RELAY_CORS_ORIGINS`.
+  - `403`: the `Origin` is not allowed by `RELAY_CORS_ORIGINS`.
   - `415`: the POST body is not `application/json`.
   - `422`: the wallet cannot balance the transaction.
   - `502`: the node refused the transaction. When the node said why, the answer's `node` field holds its answer: the
@@ -71,7 +71,7 @@ Environment variables:
 | `RELAY_HOST` | `127.0.0.1` | `127.0.0.1`, `localhost` or `::1`. The relay does not start on any other address. |
 | `RELAY_PORT` | `0` (any free port) | The port. The relay logs the port it listens on. |
 | `RELAY_TOKEN`, `RELAY_TOKEN_FILE` | none | A bearer token, at least 16 characters. When a token is set, every route requires it. |
-| `RELAY_CORS_ORIGINS` | none | Comma-separated page origins that may call the relay from a browser, for example `http://localhost:5173` |
+| `RELAY_CORS_ORIGINS` | none | Comma-separated page origins that may call the relay from a browser, for example `http://localhost:5173`. An entry `scheme://*.domain[:port]`, such as `https://*.umbradb.com`, allows every subdomain of the domain, at any depth, with that scheme and port, but not the domain itself. The domain needs two labels or more. |
 | `RELAY_TX_TTL_MS` | `60000` | The longest TTL of a DUST spend |
 | `RELAY_DUST_WAIT_MS` | `30000` | How long a request waits for pending DUST before it gets 503 |
 | `RELAY_FEE_FLOOR_DUST` | `20` | The least fee a DUST spend declares, in DUST (0 or more, up to 15 decimals) |

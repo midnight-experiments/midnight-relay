@@ -12,7 +12,7 @@ import { ScaleBigInt } from '@midnightntwrk/wallet-sdk-address-format';
 import { generateMnemonic, mnemonicToSeedSync } from '@scure/bip39';
 import { wordlist as english } from '@scure/bip39/wordlists/english.js';
 
-import { ConfigError, loadConfig, loopbackHost, parseEnvFile, parseOrigin, seedFromSecret } from '../src/config.ts';
+import { ConfigError, loadConfig, loopbackHost, originAllowed, parseEnvFile, parseOrigin, seedFromSecret } from '../src/config.ts';
 import {
   declaredFee,
   declaresEnough,
@@ -126,6 +126,53 @@ describe('origins and redaction', () => {
     assert.equal(parseOrigin('http://localhost:5173'), 'http://localhost:5173');
     for (const bad of ['http://localhost:5173/', 'http://localhost:5173/page', 'ftp://x', 'localhost:5173', '*']) {
       assert.throws(() => parseOrigin(bad), ConfigError);
+    }
+  });
+  it('accepts a wildcard over a domain of two labels or more, and refuses malformed ones', () => {
+    for (const good of ['https://*.umbradb.com', 'http://*.example.org:8080', 'https://*.a.b.example']) {
+      assert.equal(parseOrigin(good), good);
+    }
+    for (const bad of [
+      '*.umbradb.com',
+      'https://*.com',
+      'https://*.',
+      'https://*.umbradb.com/',
+      'https://*.Umbradb.com',
+      'https://a.*.umbradb.com',
+      'https://*umbradb.com',
+      'https://**.umbradb.com',
+      'https://*.*.umbradb.com',
+      'https://*.10.0.0.1',
+      'ftp://*.umbradb.com',
+    ]) {
+      assert.throws(() => parseOrigin(bad), ConfigError, bad);
+    }
+  });
+  it('allows exact origins and the subdomains of a wildcard, with its scheme and port only', () => {
+    const allowed = ['http://localhost:18580', 'https://*.umbradb.com', 'http://*.example.org:8080'].map(parseOrigin);
+    for (const yes of [
+      'http://localhost:18580',
+      'https://relay.umbradb.com',
+      'https://a.b.umbradb.com',
+      'http://app.example.org:8080',
+    ]) {
+      assert.equal(originAllowed(yes, allowed), true, yes);
+    }
+    for (const no of [
+      'http://localhost:18581',
+      'https://umbradb.com',
+      'http://relay.umbradb.com',
+      'https://relay.umbradb.com:8443',
+      'https://relay.umbradb.com/',
+      'https://RELAY.umbradb.com',
+      'https://evilumbradb.com',
+      'https://umbradb.com.evil.example',
+      'https://.umbradb.com',
+      'http://app.example.org',
+      'null',
+      '',
+    ]) {
+      assert.equal(originAllowed(no, allowed), false, no);
     }
   });
   it('redacts registered secrets wherever they appear, and refuses short ones', () => {

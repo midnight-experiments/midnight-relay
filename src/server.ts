@@ -11,7 +11,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 
-import type { RelayConfig } from './config.ts';
+import { originAllowed, type RelayConfig } from './config.ts';
 import { policyStatus } from './fee-policy.ts';
 import { indexerCounts } from './indexer-counter.ts';
 import { errorText, log } from './log.ts';
@@ -125,7 +125,7 @@ export function startServer(cfg: RelayConfig, wallet: RelayWallet): Promise<Rela
     const url = new URL(req.url ?? '/', 'http://relay.invalid');
     const origin = req.headers.origin;
     if (origin !== undefined) {
-      if (!cfg.corsOrigins.includes(origin)) throw new RelayError(403, 'this origin is not allowed');
+      if (!originAllowed(origin, cfg.corsOrigins)) throw new RelayError(403, 'this origin is not allowed');
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
     }

@@ -135,18 +135,71 @@ function withProjectId(name: string, url: string, projectId: string | undefined)
   return u.toString();
 }
 
-/** An origin exactly as a browser sends it: scheme, host and optional port, nothing else. */
+/**
+ * One entry of RELAY_CORS_ORIGINS: an origin exactly as a browser sends it (scheme, host and optional port, nothing
+ * else), or `scheme://*.domain[:port]`, which allows
+ * every subdomain of `domain`, at any depth, with that scheme and port, but not `domain` itself (list it on its own).
+ * The domain must have at least two labels: `https://*.com` is refused.
+ */
 export function parseOrigin(value: string): string {
+  const wildcard = /^(https?):\/\/\*\.(.*)$/.exec(value);
+  if (wildcard) {
+    const [, scheme, rest] = wildcard;
+    let u: URL | undefined;
+    try {
+      u = new URL(`${scheme}://${rest}`);
+    } catch {
+      u = undefined;
+    }
+    if (
+      !u ||
+      u.origin !== `${scheme}://${rest}` ||
+      !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(u.hostname) ||
+      /^[0-9.]+$/.test(u.hostname)
+    ) {
+      throw new ConfigError(
+        `RELAY_CORS_ORIGINS: ${JSON.stringify(value)} is not a wildcard origin (scheme://*.domain[:port], a domain of two labels or more)`,
+      );
+    }
+    return value;
+  }
   let u: URL;
   try {
     u = new URL(value);
   } catch {
     throw new ConfigError(`RELAY_CORS_ORIGINS: ${JSON.stringify(value)} is not an origin`);
   }
-  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.origin !== value) {
-    throw new ConfigError(`RELAY_CORS_ORIGINS: ${JSON.stringify(value)} is not an origin (scheme://host[:port])`);
+  // A "*" anywhere but at the start of the host is a mistake, not a host name, even where URL accepts it.
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.origin !== value || value.includes('*')) {
+    throw new ConfigError(
+      `RELAY_CORS_ORIGINS: ${JSON.stringify(value)} is not an origin (scheme://host[:port], or scheme://*.domain[:port])`,
+    );
   }
   return value;
+}
+
+/** Whether a request's Origin header is allowed by RELAY_CORS_ORIGINS's entries (as parseOrigin accepted them). */
+export function originAllowed(origin: string, allowed: readonly string[]): boolean {
+  if (allowed.includes(origin)) return true;
+  let u: URL;
+  try {
+    u = new URL(origin);
+  } catch {
+    return false;
+  }
+  // Only a well-formed origin, as a browser sends it (lowercase host, no path), can match a wildcard.
+  if (u.origin !== origin) return false;
+  return allowed.some((entry) => {
+    const m = /^(https?):\/\/\*\.(.*)$/.exec(entry);
+    if (!m) return false;
+    const pattern = new URL(`${m[1]}://${m[2]}`);
+    return (
+      u.protocol === pattern.protocol &&
+      u.port === pattern.port &&
+      u.hostname.endsWith(`.${pattern.hostname}`) &&
+      u.hostname.length > pattern.hostname.length + 1
+    );
+  });
 }
 
 /**
