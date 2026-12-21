@@ -121,7 +121,9 @@ host_rollback() {
 host_show_status() {
   local deployed; deployed=$({ tr '\n' ' ' < "$BASE/app/DEPLOYED"; } 2> /dev/null) || true
   echo "deployed: ${deployed:-unknown (before deploy.sh)}"
-  echo "previous: $(head -n1 "$BASE/app.prev/DEPLOYED" 2> /dev/null || echo none)"
+  local previous=none
+  [[ ! -d $BASE/app.prev ]] || previous=$(head -n1 "$BASE/app.prev/DEPLOYED" 2> /dev/null || echo 'unknown (before deploy.sh)')
+  echo "previous: $previous"
   echo "service:  $(systemctl is-active "$UNIT"), since $(systemctl show "$UNIT" -p ActiveEnterTimestamp --value)"
   echo "relay:    $(host_status_line)"
 }
