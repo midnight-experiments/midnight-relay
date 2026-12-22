@@ -1,10 +1,10 @@
 // A client of the relay with no wallet (midnight-js 5.0.1, ledger-v9 1.0.2): it builds and proves transactions of the
 // counter contract (Compact 0.36.1) with the user's proof server and leaves balancing and submission to the relay
-// through client/relay-provider.ts.
+// through client/relay-provider.ts. It reads the chain through the UmbraDB provider (test/vendor/umbradb-provider/),
+// which follows each submission by the id the relay returns.
 
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { WebSocket } from 'ws';
 
 import { CompiledContract } from '@midnight-ntwrk/compact-js';
 import { ContractState } from '@midnight-ntwrk/compact-runtime';
@@ -14,7 +14,6 @@ import {
   deployContract,
 } from '@midnight-ntwrk/midnight-js-contracts';
 import { httpClientProofProvider } from '@midnight-ntwrk/midnight-js-http-client-proof-provider';
-import { indexerPublicDataProvider } from '@midnight-ntwrk/midnight-js-indexer-public-data-provider';
 import { NodeZkConfigProvider } from '@midnight-ntwrk/midnight-js-node-zk-config-provider';
 import {
   createLedger9MidnightProvider,
@@ -25,10 +24,9 @@ import { createMidnightProviders } from '@midnight-ntwrk/midnight-js-utils';
 import * as ledger from '@midnightntwrk/ledger-v9';
 
 import { relaySubmitter, relayWalletProvider, type RelayOptions } from '../../client/relay-provider.ts';
+import { umbradbPublicDataProvider } from '../vendor/umbradb-provider/index.ts';
 import type { TestEnv } from './env.ts';
 import { memoryPrivateStateProvider } from './memory-private-state.ts';
-
-(globalThis as { WebSocket?: unknown }).WebSocket = WebSocket;
 
 /** A client key pair the relay never sees the secret of (the page derives its own). */
 export function clientKeys() {
@@ -49,7 +47,7 @@ export async function counterModule(env: TestEnv) {
 }
 
 function publicData(env: TestEnv) {
-  return indexerPublicDataProvider({ queryURL: env.indexerHttp, subscriptionURL: env.indexerWs, webSocket: WebSocket as any });
+  return umbradbPublicDataProvider({ url: env.umbradbUrl });
 }
 
 /** midnight-js providers whose wallet and submission are the relay's; `submitted` records every id the relay returns. */
@@ -59,12 +57,13 @@ export async function counterProviders(env: TestEnv, relay: RelayOptions, proofS
   const submitted: string[] = [];
   const submit = relaySubmitter(relay);
   const zkConfigProvider = new NodeZkConfigProvider<string>(dir);
+  const publicDataProvider = publicData(env);
   return {
     submitted,
     keys,
     providers: createMidnightProviders({
       privateStateProvider: memoryPrivateStateProvider(),
-      publicDataProvider: publicData(env),
+      publicDataProvider,
       zkConfigProvider,
       proofProvider: httpClientProofProvider({ url: proofServer, zkConfigProvider }),
       walletProvider: createLedger9WalletProvider(
@@ -74,11 +73,15 @@ export async function counterProviders(env: TestEnv, relay: RelayOptions, proofS
           deserializeFinalized: (b: Uint8Array) => ledger.Transaction.deserialize('signature', 'proof', 'binding', b),
         }),
       ),
-      midnightProvider: createLedger9MidnightProvider(async (tx) => {
-        const id = await submit(tx);
-        submitted.push(id);
-        return id;
-      }),
+      // Kept by the provider: it follows the submission by the id the relay returns, which names the accepted
+      // transaction also when the relay balanced it again after a refused fee.
+      midnightProvider: publicDataProvider.keepSubmissions(
+        createLedger9MidnightProvider(async (tx) => {
+          const id = await submit(tx);
+          submitted.push(id);
+          return id;
+        }),
+      ),
       config: { networkId, ttlSeconds: 3600 },
     } as any) as any,
   };

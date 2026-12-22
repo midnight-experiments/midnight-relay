@@ -1,11 +1,15 @@
 // Starts the relay as a child process, as an operator would (`node src/main.ts`), and keeps every log line it writes,
-// so tests can check the log order (scenario 3) and that no line carries a secret.
+// so tests can check the log order (scenario 3) and that no line carries a secret. Every relay a test starts writes a
+// connection log (connection-log.ts): `connectionsOutside` lists any attempt that is not to UmbraDB, the node or the
+// relay's proof server.
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { placesOutside, readConnectionLog, type ConnectionEntry } from './connection-log.ts';
 import type { TestEnv } from './env.ts';
 
 const RELAY_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -27,11 +31,12 @@ export interface RelayProcess {
   lines: LogLine[];
   status(token?: string): Promise<Record<string, any>>;
   stop(): Promise<number | null>;
+  /** The relay's connection attempts that went anywhere but UmbraDB, the node and its proof server. */
+  connectionsOutside(): ConnectionEntry[];
 }
 
 export interface StartOptions {
   env: TestEnv;
-  stateDir: string;
   seed: string;
   extraEnv?: Record<string, string>;
   /** A file the raw log is appended to (evidence). */
@@ -46,21 +51,40 @@ export function relayEnv(o: StartOptions): Record<string, string> {
     RELAY_MNEMONIC: o.seed,
     RELAY_NETWORK_ID: 'undeployed',
     RELAY_NODE: o.env.nodeUrl,
-    RELAY_INDEXER_HTTP: o.env.indexerHttp,
-    RELAY_INDEXER_WS: o.env.indexerWs,
+    RELAY_UMBRADB_URL: o.env.umbradbUrl,
     RELAY_PROOF_SERVER: o.env.relayProofServer,
-    RELAY_STATE_DIR: o.stateDir,
     RELAY_PORT: '0',
     ...o.extraEnv,
   };
 }
 
-/** Runs main.ts and resolves with its exit code and output, for processes expected to stop by themselves. */
-export function runRelayToExit(env: Record<string, string>, timeoutMs = 30_000): Promise<{ code: number | null; raw: string[] }> {
+const NODE_ARGS = ['--disable-warning=ExperimentalWarning', '--import', './test/helpers/connection-log.ts', 'src/main.ts'];
+
+/** host:port of a URL, the default port written out. */
+function placeOf(url: string): string {
+  const u = new URL(url);
+  const secure = u.protocol === 'https:' || u.protocol === 'wss:';
+  return `${u.hostname}:${u.port || (secure ? '443' : '80')}`;
+}
+
+/** The places a relay started with `env` may connect to: UmbraDB, the node, its proof server. */
+export function allowedPlaces(env: Pick<TestEnv, 'nodeUrl' | 'umbradbUrl' | 'relayProofServer'>): string[] {
+  return [placeOf(env.umbradbUrl), placeOf(env.nodeUrl), placeOf(env.relayProofServer)];
+}
+
+/**
+ * Runs main.ts and resolves with its exit code, its output and its connection attempts, for processes expected to stop
+ * by themselves.
+ */
+export function runRelayToExit(
+  env: Record<string, string>,
+  timeoutMs = 30_000,
+): Promise<{ code: number | null; raw: string[]; connections: ConnectionEntry[] }> {
+  const connectionLog = path.join(mkdtempSync(path.join(tmpdir(), 'relay-connections-')), 'connections.jsonl');
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/main.ts'], {
+    const child = spawn(process.execPath, NODE_ARGS, {
       cwd: RELAY_DIR,
-      env,
+      env: { ...env, RELAY_TEST_CONNECTION_LOG: connectionLog },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const raw: string[] = [];
@@ -73,16 +97,20 @@ export function runRelayToExit(env: Record<string, string>, timeoutMs = 30_000):
     }, timeoutMs);
     child.on('exit', (code) => {
       clearTimeout(timer);
-      resolve({ code, raw });
+      try {
+        resolve({ code, raw, connections: readConnectionLog(connectionLog) });
+      } catch (e) {
+        reject(e);
+      }
     });
   });
 }
 
 export async function startRelay(o: StartOptions): Promise<RelayProcess> {
-  mkdirSync(o.stateDir, { recursive: true });
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/main.ts'], {
+  const connectionLog = path.join(mkdtempSync(path.join(tmpdir(), 'relay-connections-')), 'connections.jsonl');
+  const child = spawn(process.execPath, NODE_ARGS, {
     cwd: RELAY_DIR,
-    env: relayEnv(o),
+    env: { ...relayEnv(o), RELAY_TEST_CONNECTION_LOG: connectionLog },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const raw: string[] = [];
@@ -138,6 +166,7 @@ export async function startRelay(o: StartOptions): Promise<RelayProcess> {
       child.kill('SIGTERM');
       return exited;
     },
+    connectionsOutside: () => placesOutside(readConnectionLog(connectionLog), allowedPlaces(o.env)),
   };
   if (o.waitSynced !== false) {
     const token = o.extraEnv?.RELAY_TOKEN;

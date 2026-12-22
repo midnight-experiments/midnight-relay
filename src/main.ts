@@ -1,9 +1,11 @@
-// Entry point. The configuration is read (and the bind address checked) before anything else; the indexer counter is
-// installed before the wallet SDK is loaded, so every indexer request the SDK makes is counted.
+// Entry point. The configuration is read (and the bind address checked) before anything else; the egress guard is
+// installed before the wallet SDK and the sync package are loaded, so every request they make goes through it.
+// The HTTP server starts before the wallet connects to UmbraDB: until it is synced, /status says why and the other
+// routes answer 503.
 
 import { ConfigError, loadConfig, originOf, type RelayConfig } from './config.ts';
+import { installEgress } from './egress.ts';
 import { policyStatus } from './fee-policy.ts';
-import { installIndexerCounter } from './indexer-counter.ts';
 import { errorText, log } from './log.ts';
 
 let cfg: RelayConfig;
@@ -14,8 +16,8 @@ try {
   process.exit(2);
 }
 
-installIndexerCounter(cfg.indexerHttpUrl, cfg.indexerWsUrl);
-const { RelayWallet } = await import('./wallet.ts');
+installEgress(cfg);
+const { FatalStartError, RelayWallet } = await import('./wallet.ts');
 const { startServer } = await import('./server.ts');
 
 process.on('unhandledRejection', (e) => log('error', 'unhandled rejection', { error: errorText(e) }));
@@ -23,9 +25,7 @@ process.on('unhandledRejection', (e) => log('error', 'unhandled rejection', { er
 log('info', 'starting', {
   networkId: cfg.networkId,
   node: originOf(cfg.nodeWsUrl),
-  indexer: originOf(cfg.indexerHttpUrl),
   proofServer: originOf(cfg.proofServerUrl),
-  stateDir: cfg.stateDir,
   tokenRequired: cfg.token !== undefined,
   corsOrigins: cfg.corsOrigins,
   txTtlMs: cfg.txTtlMs,
@@ -33,19 +33,29 @@ log('info', 'starting', {
   feePolicy: policyStatus(cfg.feePolicy),
 });
 
-const wallet = await RelayWallet.open(cfg);
+const wallet = new RelayWallet(cfg);
 cfg.seed.fill(0);
 const server = await startServer(cfg, wallet);
 
 let stopping = false;
-async function stop(signal: string): Promise<void> {
+async function stop(signal: string, code = 0): Promise<void> {
   if (stopping) return;
   stopping = true;
   log('info', 'stopping', { signal });
   await server.close().catch(() => undefined);
-  await wallet.close().catch((e) => log('warn', 'wallet close failed', { error: errorText(e) }));
+  await wallet.close().catch((e: unknown) => log('warn', 'wallet close failed', { error: errorText(e) }));
   log('info', 'stopped');
-  process.exit(0);
+  process.exit(code);
 }
 process.on('SIGINT', () => void stop('SIGINT'));
 process.on('SIGTERM', () => void stop('SIGTERM'));
+
+wallet.start().catch((e: unknown) => {
+  if (e instanceof FatalStartError) {
+    log('error', 'UmbraDB refused: the relay stops', { code: e.code, error: e.message });
+    void stop('fatal start', 2);
+    return;
+  }
+  log('error', 'the wallet did not start', { error: errorText(e) });
+  void stop('wallet start failed', 1);
+});

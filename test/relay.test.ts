@@ -1,11 +1,12 @@
-// The relay on a localnet: user story 5's four scenarios, the status and log rules, CORS, the state on disk, the node's
-// refusal in the answer, and a small Compact 0.36.1 contract deployed and called through the relay. Needs the localnet
-// of test/localnet/ (see its README) and the compiled counter; skipped without them.
+// The relay on a localnet: user story 5's four scenarios, the status and log rules, CORS, a restart (a first sync each
+// time: no state file), the node's refusal in the answer, and a small Compact 0.36.1 contract deployed and called
+// through the relay. Every relay started here connects only to UmbraDB, the node and its proof server. Needs the
+// localnet of test/localnet/ (see its README) and the compiled counter; skipped without them.
 //
 // Only one relay may use the genesis wallet at a time: the suites run one file at a time (--test-concurrency=1).
 
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -15,8 +16,9 @@ import { generateMnemonic } from '@scure/bip39';
 import { wordlist as english } from '@scure/bip39/wordlists/english.js';
 
 import { GENESIS_SEED, localnet } from './helpers/env.ts';
-import { dust, waitForTx } from './helpers/indexer.ts';
-import { startRelay, workDir, type RelayProcess } from './helpers/relay-process.ts';
+import { declaredIn, erasedFee } from './helpers/fees.ts';
+import { runRelayToExit, relayEnv, startRelay, workDir, type RelayProcess } from './helpers/relay-process.ts';
+import { dust, includedTx, waitForTx } from './helpers/umbradb.ts';
 
 const env = localnet();
 const skip = env === undefined ? 'no localnet: set AA00083_RUN_ENV or the TEST_* URLs' : false;
@@ -27,7 +29,7 @@ const TOKEN = `relay-test-${Array.from(globalThis.crypto.getRandomValues(new Uin
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 
-/** The key material a log line or the state file must never carry: the seed and the three role seeds. */
+/** The key material a log line or /status must never carry: the seed and the three role seeds. */
 function keyNeedles(seedHex: string): string[] {
   const seed = Buffer.from(seedHex, 'hex');
   const hd = HDWallet.fromSeed(seed);
@@ -42,6 +44,16 @@ function keyNeedles(seedHex: string): string[] {
   return out.filter((n) => n.replace(/0/g, '').length > 4); // the genesis seed itself is mostly zeros; its role seeds are not
 }
 
+/** The highest block of a transaction the relay balanced, as UmbraDB stored it. */
+let lastStoredHeight = 0;
+
+/** The fee the wallet SDK prices a stored transaction at, and what its DUST spends declare, from the node's bytes. */
+async function feesOf(id: string) {
+  const t = await includedTx(env!, id);
+  lastStoredHeight = Math.max(lastStoredHeight, t.height);
+  return { t, feeDust: dust(erasedFee(t.raw, t.parametersBefore)), declaredDust: dust(declaredIn(t.raw)) };
+}
+
 async function post(relay: RelayProcess, route: string, body: unknown, headers: Record<string, string> = {}) {
   const res = await fetch(`${relay.url}${route}`, {
     method: 'POST',
@@ -53,23 +65,27 @@ async function post(relay: RelayProcess, route: string, body: unknown, headers: 
 
 const results: Record<string, unknown> = { startedAt: new Date().toISOString() };
 
+/** The relay's working folder (the repository root) and what is in it: the relay must add nothing there. */
+const RELAY_DIR = new URL('..', import.meta.url);
+const relayDirEntries = () => readdirSync(RELAY_DIR).sort();
+
 describe('the relay on the localnet', { skip }, () => {
   let relay: RelayProcess;
   let run: string;
-  let stateDir: string;
   let client: typeof import('./helpers/counter-client.ts');
   const relayOpts = { url: '', token: TOKEN };
   let counterA = '';
   let counterB = '';
 
+  let entriesAtStart: string[] = [];
+
   before(async () => {
+    entriesAtStart = relayDirEntries();
     client = await import('./helpers/counter-client.ts');
     run = workDir(env!.workDir, `relay-${new Date().toISOString().replace(/[:.]/g, '')}`);
-    stateDir = path.join(run, 'state');
     const t0 = Date.now();
     relay = await startRelay({
       env: env!,
-      stateDir,
       seed: GENESIS_SEED,
       extraEnv: { RELAY_TOKEN: TOKEN, RELAY_CORS_ORIGINS: ORIGIN },
       logFile: path.join(run, 'relay.log'),
@@ -83,16 +99,23 @@ describe('the relay on the localnet', { skip }, () => {
     if (run) writeFileSync(path.join(run, 'results.json'), JSON.stringify(results, (_k, v) => (typeof v === 'bigint' ? v.toString() : v), 2));
   });
 
-  it('/status: addresses, NIGHT, DUST and shielded balances, sync state and the indexer count; no key', async () => {
+  it('/status: addresses, NIGHT and DUST, sync state and the UmbraDB counts; no key, no shielded part', async () => {
     const s = await relay.status(TOKEN);
     assert.equal(s.synced, true);
-    assert.match(s.addresses.shielded, /^mn_shield-addr_undeployed1/);
+    assert.equal(s.addresses.shielded, undefined, 'the relay syncs no shielded coins');
     assert.match(s.addresses.unshielded, /^mn_addr_undeployed1/);
     assert.match(s.addresses.dust, /^mn_dust_undeployed1/);
     assert.ok(BigInt(s.balances.night) > 0n);
     assert.ok(BigInt(s.balances.dustSpecks) > 0n);
-    assert.ok(Object.keys(s.balances.shielded).length >= 1);
-    assert.ok(s.indexerRequests.httpRequests + s.indexerRequests.wsMessagesSent > 0, 'the indexer requests are counted');
+    assert.equal(s.balances.shielded, undefined);
+    assert.equal(s.progress.shielded, undefined);
+    assert.equal(s.umbradb.connect, 'ok');
+    assert.ok(s.umbradb.dust.passes >= 1, 'a Dust pass was applied');
+    assert.ok(s.umbradb.requests.byArea.chain.requests > 0, 'the chain reads are counted');
+    assert.ok(s.umbradb.requests.privateCalls.requests > 0, 'the private calls are counted');
+    assert.equal(s.umbradb.requests.byArea.shielded, undefined, 'no shielded route is read');
+    assert.equal(s.umbradb.requests.refusedElsewhere, 0);
+    assert.deepEqual(relay.connectionsOutside(), []);
     const text = JSON.stringify(s);
     for (const n of keyNeedles(GENESIS_SEED)) assert.ok(!text.includes(n), 'no key material in /status');
     results.status = s;
@@ -150,22 +173,23 @@ describe('the relay on the localnet', { skip }, () => {
   });
 
   it('a Compact 0.36.1 contract deployed through the two-step path (/balance, /submit)', async () => {
+    // midnight-js waits for the deploy through the UmbraDB provider, by the id the relay returned.
     const a = await client.deployCounter(env!, relayOpts);
     assert.equal(a.status, 'SucceedEntirely');
-    const ta = await waitForTx(env!.indexerHttp, { identifier: a.txId });
-    assert.equal(ta.status, 'SUCCESS');
+    const fa = await feesOf(a.txId);
+    assert.equal(fa.t.outcome, 'success');
     const b = await client.deployCounter(env!, relayOpts);
-    const tb = await waitForTx(env!.indexerHttp, { identifier: b.txId });
-    assert.equal(tb.status, 'SUCCESS');
+    const fb = await feesOf(b.txId);
+    assert.equal(fb.t.outcome, 'success');
     counterA = a.address;
     counterB = b.address;
     results.deploy = [
-      { address: a.address, txId: a.txId, ms: a.ms, feeDust: dust(ta.feeSpecks), height: ta.height },
-      { address: b.address, txId: b.txId, ms: b.ms, feeDust: dust(tb.feeSpecks), height: tb.height },
+      { address: a.address, txId: a.txId, ms: a.ms, feeDust: fa.feeDust, declaredDust: fa.declaredDust, height: fa.t.height },
+      { address: b.address, txId: b.txId, ms: b.ms, feeDust: fb.feeDust, declaredDust: fb.declaredDust, height: fb.t.height },
     ];
   });
 
-  it('scenario 1: a proved, unbalanced call posted to /relay returns an id the indexer reports as accepted', async () => {
+  it('scenario 1: a proved, unbalanced call posted to /relay returns an id UmbraDB stores as a success', async () => {
     assert.ok(counterA, 'needs the deployed counter');
     const before = await client.counterValue(env!, counterA);
     const inc = await client.provedIncrement(env!, relayOpts, counterA);
@@ -174,8 +198,9 @@ describe('the relay on the localnet', { skip }, () => {
     const callMs = Date.now() - t0;
     assert.equal(r.status, 200, JSON.stringify(r.json));
     const ttlLeftMs = new Date(r.json.ttl).getTime() - (t0 + callMs);
-    const t = await waitForTx(env!.indexerHttp, { identifier: r.json.txId });
-    assert.equal(t.status, 'SUCCESS');
+    const { t, feeDust, declaredDust } = await feesOf(r.json.txId);
+    assert.equal(t.outcome, 'success');
+    assert.equal(declaredDust, dust(BigInt(r.json.declaredFeeSpecks)), 'the bytes declare the fee the relay answered');
     assert.equal(await client.counterValue(env!, counterA), before + 1n);
     results.scenario1 = {
       txId: r.json.txId,
@@ -184,7 +209,8 @@ describe('the relay on the localnet', { skip }, () => {
       balanceMs: r.json.balanceMs,
       ttl: r.json.ttl,
       ttlLeftAtAnswerMs: ttlLeftMs,
-      feeDust: dust(t.feeSpecks),
+      feeDust,
+      declaredDust,
       estimatedFeeDust: dust(BigInt(r.json.estimatedFeeSpecks)),
       height: t.height,
     };
@@ -250,7 +276,6 @@ describe('the relay on the localnet', { skip }, () => {
     assert.equal(after.coins.dustAvailable, before.coins.dustAvailable);
     assert.equal(after.pendingTransactions, before.pendingTransactions);
     assert.equal(after.balances.night, before.balances.night);
-    assert.deepEqual(after.balances.shielded, before.balances.shielded);
     results.scenario2 = { answers, unprovenBytes: unproven.length };
   });
 
@@ -266,9 +291,9 @@ describe('the relay on the localnet', { skip }, () => {
     const wallMs = Date.now() - t0;
     assert.equal(ra.status, 200, JSON.stringify(ra.json));
     assert.equal(rb.status, 200, JSON.stringify(rb.json));
-    const [ta, tb] = [await waitForTx(env!.indexerHttp, { identifier: ra.json.txId }), await waitForTx(env!.indexerHttp, { identifier: rb.json.txId })];
-    assert.equal(ta.status, 'SUCCESS');
-    assert.equal(tb.status, 'SUCCESS');
+    const [fa, fb] = [await feesOf(ra.json.txId), await feesOf(rb.json.txId)];
+    assert.equal(fa.t.outcome, 'success');
+    assert.equal(fb.t.outcome, 'success');
     // The log: one request's start comes after the other's submission, and the second waited in the queue.
     const lines = relay.lines.slice(firstLine).filter((l) => ['start', 'balanced', 'submitted'].includes(l.msg));
     const order = lines.map((l) => `${l.msg}:${l.rid}`);
@@ -282,18 +307,18 @@ describe('the relay on the localnet', { skip }, () => {
       wallMs,
       order,
       secondQueuedMs: secondStart.queuedMs,
-      fees: [dust(ta.feeSpecks), dust(tb.feeSpecks)],
-      heights: [ta.height, tb.height],
+      fees: [fa.feeDust, fb.feeDust],
+      declared: [fa.declaredDust, fb.declaredDust],
+      heights: [fa.t.height, fb.t.height],
       relayCalls: [ra.json, rb.json].map((j) => ({ txId: j.txId, balanceMs: j.balanceMs, totalMs: j.totalMs, ttl: j.ttl })),
     };
   });
 
-  it('a relay whose wallet is not synced answers 503 and balances nothing', async () => {
+  it('a relay that cannot reach UmbraDB answers 503 and balances nothing', async () => {
     const inc = await client.provedIncrement(env!, relayOpts, counterA);
     const dead = await startRelay({
-      // The indexer's subscriptions, which the wallets sync with, go nowhere.
-      env: { ...env!, indexerWs: 'ws://127.0.0.1:9/api/v4/graphql/ws' },
-      stateDir: path.join(run, 'state-unsynced'),
+      // UmbraDB at a port nothing listens on: the start retries every 30 s.
+      env: { ...env!, umbradbUrl: 'http://127.0.0.1:9' },
       seed: GENESIS_SEED,
       waitSynced: false,
       logFile: path.join(run, 'relay-unsynced.log'),
@@ -307,51 +332,68 @@ describe('the relay on the localnet', { skip }, () => {
         body: JSON.stringify({ tx: hex(inc.bytes) }),
       });
       assert.equal(r.status, 503);
-      assert.equal(r.headers.get('retry-after'), '10');
+      assert.equal(r.headers.get('retry-after'), '30');
+      assert.equal((await dead.status()).umbradb.connect, 'umbradb-unreachable');
+      assert.deepEqual(dead.connectionsOutside(), []);
     } finally {
       await dead.stop();
     }
   });
 
-  it('the synced state is on disk without keys, and a restart resumes from it', async () => {
-    const file = path.join(stateDir, 'wallet-state.json');
-    assert.ok(existsSync(file), 'the state file exists');
-    assert.equal(statSync(file).mode & 0o777, 0o600);
-    const text = readFileSync(file, 'utf8');
-    const snap = JSON.parse(text);
-    assert.equal(snap.format, 'umbra-evm-relay-wallet-state');
-    for (const n of keyNeedles(GENESIS_SEED)) assert.ok(!text.includes(n), 'no key material in the state file');
-    results.stateFileBytes = text.length;
-
+  it('a restart syncs from nothing again: the same DUST as before the stop, or more, and it still relays', async () => {
+    // Nothing of the wallet's is pending, and a Dust pass has read the block of the last relayed transaction (its
+    // change coin arrives with that pass), so the restart has nothing more to find.
+    let before = await relay.status(TOKEN);
+    const caughtUp = (s: typeof before) => s.pendingTransactions === 0 && s.umbradb.dust.lastPassHeight >= lastStoredHeight;
+    for (const deadline = Date.now() + 60_000; !caughtUp(before) && Date.now() < deadline; ) {
+      await delay(1_000);
+      before = await relay.status(TOKEN);
+    }
+    assert.ok(lastStoredHeight > 0);
+    assert.ok(caughtUp(before), JSON.stringify({ pending: before.pendingTransactions, pass: before.umbradb.dust.lastPassHeight, lastStoredHeight }));
     await relay.stop();
+    assert.deepEqual(relayDirEntries(), entriesAtStart, 'the relay added nothing to its working folder: no state file');
     const t0 = Date.now();
     relay = await startRelay({
       env: env!,
-      stateDir,
       seed: GENESIS_SEED,
       extraEnv: { RELAY_TOKEN: TOKEN, RELAY_CORS_ORIGINS: ORIGIN },
       logFile: path.join(run, 'relay.log'),
     });
-    const resumedMs = Date.now() - t0;
+    const resyncMs = Date.now() - t0;
+    assert.ok(resyncMs < 10_000, `synced ${resyncMs} ms after the start`);
     const s = await relay.status(TOKEN);
-    assert.equal(s.restoredFromDisk, true);
     assert.equal(s.synced, true);
-    results.restartSyncMs = resumedMs;
+    assert.equal(s.restoredFromDisk, undefined);
+    assert.equal(s.balances.night, before.balances.night);
+    // Dust only grows while nothing is spent; the restart reads the same coins.
+    assert.ok(BigInt(s.balances.dustSpecks) >= BigInt(before.balances.dustSpecks), `${s.balances.dustSpecks} < ${before.balances.dustSpecks}`);
+    assert.equal(s.coins.dustAvailable, before.coins.dustAvailable);
+    results.restart = { resyncMs, dustBefore: before.balances.dustSpecks, dustAfter: s.balances.dustSpecks };
     // And it still relays.
     const inc = await client.provedIncrement(env!, relayOpts, counterB);
     const r = await post(relay, '/relay', { tx: hex(inc.bytes) });
     assert.equal(r.status, 200, JSON.stringify(r.json));
-    assert.equal((await waitForTx(env!.indexerHttp, { identifier: r.json.txId })).status, 'SUCCESS');
+    const t = await waitForTx(env!, { identifier: r.json.txId });
+    assert.equal(t.outcome, 'success');
+    lastStoredHeight = Math.max(lastStoredHeight, t.height);
+    assert.deepEqual(relay.connectionsOutside(), []);
   });
 
-  it('a mnemonic and a Blockfrost project id read from an env file; the logs carry no word sequence, key, token or project id', async () => {
+  it('a Blockfrost project id in the env file stops the start with code 2', async () => {
+    const secretsFile = path.join(run, 'secrets-blockfrost.env');
+    writeFileSync(secretsFile, `RELAY_BLOCKFROST_PROJECT_ID=preprod${'ab'.repeat(16)}\n`, { mode: 0o600 });
+    const { code, raw } = await runRelayToExit({ ...relayEnv({ env: env!, seed: GENESIS_SEED }), RELAY_SECRETS_ENV_FILE: secretsFile });
+    assert.equal(code, 2);
+    assert.match(raw.join('\n'), /RELAY_BLOCKFROST_PROJECT_ID is set in the env file/);
+  });
+
+  it('a mnemonic read from an env file; the logs carry no word sequence, key, token or UmbraDB URL', async () => {
     const words = generateMnemonic(english, 256);
-    const fakeProjectId = `preprod${Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')}`;
     const secretsFile = path.join(run, 'secrets.env');
-    writeFileSync(secretsFile, [`TEST_MNEMONIC=${words}`, `RELAY_BLOCKFROST_PROJECT_ID=${fakeProjectId}`].join('\n') + '\n', { mode: 0o600 });
+    writeFileSync(secretsFile, `TEST_MNEMONIC=${words}\n`, { mode: 0o600 });
     const second = await startRelay({
       env: env!,
-      stateDir: path.join(run, 'state-mnemonic'),
       seed: '',
       extraEnv: {
         RELAY_MNEMONIC: '',
@@ -365,9 +407,9 @@ describe('the relay on the localnet', { skip }, () => {
     try {
       s = await second.status(TOKEN);
       assert.equal(s.synced, true);
-      // The project id rides in the indexer URLs' query; the requests are still counted.
-      assert.ok(s.indexerRequests.httpRequests + s.indexerRequests.wsMessagesSent > 0, 'indexer requests counted');
-      assert.notEqual(s.addresses.shielded, results.status && (results.status as any).addresses.shielded);
+      assert.ok(s.umbradb.requests.byArea.chain.requests > 0, 'UmbraDB requests counted');
+      assert.notEqual(s.addresses.dust, results.status && (results.status as any).addresses.dust);
+      assert.deepEqual(second.connectionsOutside(), []);
       // Bytes that fail make the relay log an error; it must not quote a secret either.
       const r = await post(second, '/relay', { tx: '00ff' });
       assert.equal(r.status, 400);
@@ -384,14 +426,12 @@ describe('the relay on the localnet', { skip }, () => {
     const logLines = allLogs.split('\n').filter(Boolean).length;
     assert.ok(logLines >= second.raw.length + relay.raw.length);
     for (const t of triples) assert.ok(!allLogs.includes(t), 'no mnemonic word sequence in a log line');
-    for (const n of [...keyNeedles(GENESIS_SEED), TOKEN, fakeProjectId, env!.indexerHttp]) {
-      assert.ok(!allLogs.includes(n), 'no key, token, project id or indexer URL in a log line');
+    for (const n of [...keyNeedles(GENESIS_SEED), TOKEN, env!.umbradbUrl]) {
+      assert.ok(!allLogs.includes(n), 'no key, token or UmbraDB URL in a log line');
     }
-    const stateText = readFileSync(path.join(run, 'state-mnemonic', 'wallet-state.json'), 'utf8');
-    for (const t of triples) assert.ok(!stateText.includes(t));
     results.mnemonicWallet = {
       synced: s.synced,
-      indexerRequests: s.indexerRequests,
+      umbradbRequests: s.umbradb.requests,
       logLines: second.raw.length,
       checkedLogFiles: logFiles,
       checkedLogLines: logLines,

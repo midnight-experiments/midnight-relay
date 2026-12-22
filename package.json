@@ -10,8 +10,11 @@
   },
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning src/main.ts",
+    "pretest": "node scripts/apply-patches.mjs",
     "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 test/*.test.ts",
-    "typecheck": "tsc -p tsconfig.json"
+    "pretypecheck": "node scripts/apply-patches.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "build:vendor": "tsc -p vendor/wallet-sdk-umbradb-sync/tsconfig.build.json"
   },
   "dependencies": {
     "@midnightntwrk/ledger-v9": "1.0.2",
@@ -20,24 +23,23 @@
     "@midnightntwrk/wallet-sdk-dust-wallet": "5.1.0",
     "@midnightntwrk/wallet-sdk-facade": "5.0.1",
     "@midnightntwrk/wallet-sdk-hd": "4.0.0",
-    "@midnightntwrk/wallet-sdk-shielded": "4.0.1",
+    "@midnightntwrk/wallet-sdk-umbradb-sync": "file:vendor/wallet-sdk-umbradb-sync",
     "@midnightntwrk/wallet-sdk-unshielded-wallet": "4.0.1",
     "@scure/bip39": "2.2.0",
-    "rxjs": "7.8.2",
-    "ws": "8.21.0"
+    "rxjs": "7.8.2"
   },
   "devDependencies": {
     "@midnight-ntwrk/compact-js": "3.0.2",
     "@midnight-ntwrk/compact-runtime": "0.21.0",
     "@midnight-ntwrk/midnight-js-contracts": "5.0.1",
     "@midnight-ntwrk/midnight-js-http-client-proof-provider": "5.0.1",
-    "@midnight-ntwrk/midnight-js-indexer-public-data-provider": "5.0.1",
     "@midnight-ntwrk/midnight-js-node-zk-config-provider": "5.0.1",
     "@midnight-ntwrk/midnight-js-types": "5.0.1",
     "@midnight-ntwrk/midnight-js-utils": "5.0.1",
     "@types/node": "22.20.0",
     "@types/ws": "8.18.1",
     "tsx": "4.22.5",
-    "typescript": "5.9.3"
+    "typescript": "5.9.3",
+    "ws": "8.21.0"
   }
 }

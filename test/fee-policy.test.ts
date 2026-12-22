@@ -3,14 +3,18 @@
 // of test/localnet/ (see its README) and the compiled counter; skipped without them.
 //
 // - With the default policy, a counter deploy (midnight-js through the page's providers) and a call declare
-//   max(20 DUST, 1.8 × estimate), read from the DUST spend the indexer holds, and are accepted. The accepted call
+//   max(20 DUST, 1.8 × estimate), read from the DUST spend in the node's block, and are accepted. The accepted call
 //   submitted again gets the same id and nothing new. A balanced call submitted after its TTL is refused for another
 //   reason and answered at once, without a retry.
 // - A relay whose only step declares half the estimate (floor 0, multiplier and cap 0.5) shows the node's refusal for
 //   the fee, answered without a retry.
 // - A relay that starts at half the estimate (floor 0, multiplier 0.5, cap 10) gets its first submissions refused for
 //   the fee and balances again with the multiplier doubled until the node accepts; the caller (midnight-js through the
-//   page's providers, the two-step routes, /relay) gets the accepted transaction's id and result.
+//   page's providers, the two-step routes, /relay) gets the accepted transaction's id and result. midnight-js follows
+//   it through the UmbraDB provider, by that id: the record carries the accepted transaction's hash.
+//
+// The ledger's fee comes from the transaction's bytes (`erasedFee`, the wallet SDK's price with proofs erased, at the
+// parameters of the block before): UmbraDB serves no paid fee.
 //
 // Below a multiplier of 1 the relay declares less than the estimate, which the wallet SDK can balance only while the
 // user's part pays at least the difference on its own: a counter deploy does at 0.5, a counter call does not. The
@@ -27,7 +31,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { GENESIS_SEED, localnet } from './helpers/env.ts';
 import { checkDeclared, DEFAULT_FLOOR_SPECKS as FLOOR, declaredIn, erasedFee } from './helpers/fees.ts';
-import { dust, includedTx } from './helpers/indexer.ts';
+import { dust, includedTx } from './helpers/umbradb.ts';
 import { startRelay, workDir, type LogLine, type RelayProcess } from './helpers/relay-process.ts';
 
 const env = localnet();
@@ -56,19 +60,17 @@ const results: Record<string, unknown> = { startedAt: new Date().toISOString() }
 
 describe('the fee policy on the localnet', { skip }, () => {
   let run: string;
-  let stateDir: string;
   let client: typeof import('./helpers/counter-client.ts');
   const relayOpts = { url: '', token: TOKEN };
   let counter = '';
   let acceptedFinal: string | undefined;
 
   const start = (name: string, settings: Record<string, string>) =>
-    startRelay({ env: env!, stateDir, seed: GENESIS_SEED, extraEnv: { RELAY_TOKEN: TOKEN, ...settings }, logFile: path.join(run, `relay-${name}.log`) });
+    startRelay({ env: env!, seed: GENESIS_SEED, extraEnv: { RELAY_TOKEN: TOKEN, ...settings }, logFile: path.join(run, `relay-${name}.log`) });
 
   before(async () => {
     client = await import('./helpers/counter-client.ts');
     run = workDir(env!.workDir, `fee-${new Date().toISOString().replace(/[:.]/g, '')}`);
-    stateDir = path.join(run, 'state');
   });
 
   after(() => {
@@ -104,12 +106,12 @@ describe('the fee policy on the localnet', { skip }, () => {
       const estimate = BigInt(String(b.estimatedFeeSpecks));
       const declared = BigInt(String(b.declaredFeeSpecks));
       const excess = checkDeclared(declared, FLOOR, 1_800, estimate);
-      const t = await includedTx(env!.indexerHttp, a.txId);
-      assert.equal(t.status, 'SUCCESS');
+      const t = await includedTx(env!, a.txId);
+      assert.equal(t.outcome, 'success');
       assert.equal(t.hash, b.txHash, 'the transaction balanced is the one included');
       assert.equal(declaredIn(t.raw), declared, 'the DUST spend on chain declares what the relay logged');
-      assert.ok(t.feeSpecks <= declared, 'the fee paid by the ledger is at most the fee declared');
       const erased = erasedFee(t.raw, t.parametersBefore);
+      assert.ok(erased <= declared, 'the ledger fee of these bytes is at most the fee declared');
       // Recorded, not checked: the price can move between the estimate and the block before inclusion.
       const estimateOverErased = Number(estimate) / Number(erased);
       results.defaultDeploy = {
@@ -119,7 +121,6 @@ describe('the fee policy on the localnet', { skip }, () => {
         estimatedFeeDust: dust(estimate),
         declaredFeeDust: dust(declared),
         onChainDeclaredDust: dust(declaredIn(t.raw)),
-        indexerFeeDust: dust(t.feeSpecks),
         erasedFeeDust: dust(erased),
         estimateOverErased,
         oneEightTimesEstimateDust: dust((estimate * 1_800n + 999n) / 1000n),
@@ -146,8 +147,8 @@ describe('the fee policy on the localnet', { skip }, () => {
       assert.equal(s.json.feeAttempts, undefined);
       assert.equal(s.json.declaredFeeSpecks, b.json.declaredFeeSpecks);
       assert.equal(s.json.feeMultiplier, 1.8);
-      const t = await includedTx(env!.indexerHttp, s.json.txId);
-      assert.equal(t.status, 'SUCCESS');
+      const t = await includedTx(env!, s.json.txId);
+      assert.equal(t.outcome, 'success');
       assert.equal(declaredIn(t.raw), declared);
       assert.equal(await client.counterValue(env!, counter), before + 1n);
       acceptedFinal = b.json.tx;
@@ -157,7 +158,6 @@ describe('the fee policy on the localnet', { skip }, () => {
         firstIdentifierIsTxId: b.json.identifiers[0] === s.json.txId,
         estimatedFeeDust: dust(estimate),
         declaredFeeDust: dust(declared),
-        indexerFeeDust: dust(t.feeSpecks),
         erasedFeeDust: dust(erasedFee(t.raw, t.parametersBefore)),
         height: t.height,
       };
@@ -290,18 +290,30 @@ describe('the fee policy on the localnet', { skip }, () => {
       const a = await client.deployCounter(env!, relayOpts);
       assert.equal(a.status, 'SucceedEntirely');
       assert.deepEqual(a.submitted, [a.txId], 'the provider got one id, and midnight-js waited for it');
-      const t = await includedTx(env!.indexerHttp, a.txId);
-      assert.equal(t.status, 'SUCCESS');
+      const t = await includedTx(env!, a.txId);
+      assert.equal(t.outcome, 'success');
       const lines = feeLines(relay, from);
       const steps = checkSteps(lines, t.hash);
       const declared = BigInt(String(steps.again.at(-1)!.declaredFeeSpecks));
       assert.equal(declaredIn(t.raw), declared, 'the accepted DUST spend declares the last step');
-      assert.ok(t.feeSpecks <= declared);
+      assert.ok(erasedFee(t.raw, t.parametersBefore) <= declared);
+      // The UmbraDB provider found the accepted transaction by the id: its hash, not the hash midnight-js submitted.
+      const record = a.deployed.deployTxData.public;
+      const bareHex = (h: string) => String(h).replace(/^0x/, '').toLowerCase();
+      assert.equal(String(record.txHash), t.hash);
+      assert.equal(String(record.txId), a.txId);
+      // The stored transaction's identifiers, and nothing of the transaction midnight-js submitted: no handle, no
+      // unshielded effects.
+      assert.deepEqual([...record.identifiers].map(bareHex), t.identifiers);
+      assert.ok(t.identifiers.includes(bareHex(a.txId)));
+      assert.equal(record.tx, undefined);
+      assert.deepEqual(record.unshielded, { created: [], spent: [] });
+      assert.notEqual(t.hash, steps.refused[0]!.txHash);
       for (const r of steps.refused) assert.ok(BigInt(String(r.declaredFeeSpecks)) < declared);
       results.fallbackDeploy = {
         txId: a.txId,
         acceptedTxHash: t.hash,
-        indexerFeeDust: dust(t.feeSpecks),
+        erasedFeeDust: dust(erasedFee(t.raw, t.parametersBefore)),
         steps: lines.map((l) => ({ msg: l.msg, txHash: l.txHash, feeMultiplier: l.feeMultiplier, estimatedFeeSpecks: l.estimatedFeeSpecks, declaredFeeSpecks: l.declaredFeeSpecks, node: l.node, retriesLeft: l.retriesLeft, feeRetries: l.feeRetries })),
       };
     });
@@ -322,8 +334,8 @@ describe('the fee policy on the localnet', { skip }, () => {
       assert.equal(s.json.feeAttempts[0].node.code, 1010);
       assert.equal(s.json.feeAttempts[0].node.data, 'Custom error: 138');
       assert.equal(s.json.feeMultiplier, [1, 2, 4][s.json.feeRetries - 1]);
-      const t = await includedTx(env!.indexerHttp, s.json.txId);
-      assert.equal(t.status, 'SUCCESS');
+      const t = await includedTx(env!, s.json.txId);
+      assert.equal(t.outcome, 'success');
       assert.equal(t.hash, s.json.txHash);
       assert.equal(declaredIn(t.raw), BigInt(s.json.declaredFeeSpecks));
       checkSteps(feeLines(relay, from), s.json.txHash);
@@ -332,7 +344,7 @@ describe('the fee policy on the localnet', { skip }, () => {
         balanced: { txHash: b.json.txHash, identifiers: b.json.identifiers, estimatedFeeSpecks: b.json.estimatedFeeSpecks, declaredFeeSpecks: b.json.declaredFeeSpecks },
         answer: s.json,
         sameFirstIdentifier: b.json.identifiers[0] === s.json.txId,
-        indexerFeeDust: dust(t.feeSpecks),
+        erasedFeeDust: dust(erasedFee(t.raw, t.parametersBefore)),
         height: t.height,
       };
     });
@@ -343,13 +355,13 @@ describe('the fee policy on the localnet', { skip }, () => {
       const r = await post(relay, '/relay', { tx: hex(deploy.bytes) });
       assert.equal(r.status, 200, JSON.stringify(r.json));
       assert.ok(r.json.feeRetries >= 1);
-      const t = await includedTx(env!.indexerHttp, r.json.txId);
-      assert.equal(t.status, 'SUCCESS');
+      const t = await includedTx(env!, r.json.txId);
+      assert.equal(t.outcome, 'success');
       assert.equal(t.hash, r.json.txHash);
       assert.equal(declaredIn(t.raw), BigInt(r.json.declaredFeeSpecks));
       checkSteps(feeLines(relay, from), r.json.txHash);
       assert.equal(await client.counterValue(env!, deploy.address), 0n, 'the counter is deployed');
-      results.fallbackRelay = { answer: r.json, indexerFeeDust: dust(t.feeSpecks) };
+      results.fallbackRelay = { answer: r.json, erasedFeeDust: dust(erasedFee(t.raw, t.parametersBefore)) };
     });
 
     it('/status counts the refusals for the fee, the retries and the transactions accepted after one', async () => {

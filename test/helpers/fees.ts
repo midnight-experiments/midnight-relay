@@ -3,7 +3,7 @@
 
 import * as ledger from '@midnightntwrk/ledger-v9';
 
-import { SPECK_PER_DUST } from './indexer.ts';
+import { SPECK_PER_DUST } from './umbradb.ts';
 
 export const DEFAULT_FLOOR_SPECKS = 20n * SPECK_PER_DUST;
 

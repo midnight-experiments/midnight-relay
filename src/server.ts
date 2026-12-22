@@ -2,7 +2,7 @@
 //   POST /balance  {"tx": hex of a proved, unbound transaction, "ttl"?: ISO time}  → {"tx": hex of the finalized one, …}
 //   POST /submit   {"tx": hex of a finalized transaction}                          → {"txId": …, "txHash": …, …}
 //   POST /relay    {"tx": hex of a proved, unbound transaction, "ttl"?: ISO time}  → {"txId": …, …}
-//   GET  /status   the wallet's addresses, balances and sync state, and the indexer request count; never a key.
+//   GET  /status   the wallet's addresses, balances and sync state, and UmbraDB's requests; never a key or a URL.
 // A submission the node refuses for its fee is balanced again and resubmitted inside the same request (wallet.ts); the
 // answer names the transaction the node accepted.
 // One transaction at a time: every POST runs inside one queue. A request whose Origin is not configured is refused
@@ -13,7 +13,6 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 
 import { originAllowed, type RelayConfig } from './config.ts';
 import { policyStatus } from './fee-policy.ts';
-import { indexerCounts } from './indexer-counter.ts';
 import { errorText, log } from './log.ts';
 import { RelayError, type BalanceResult, type RelayWallet, type SubmitResult } from './wallet.ts';
 
@@ -152,7 +151,6 @@ export function startServer(cfg: RelayConfig, wallet: RelayWallet): Promise<Rela
         ...wallet.status(),
         relay: { ...wallet.stats, queue: queue.length, proofServer: 'own (configured)', tokenRequired: !!tokenDigest },
         feePolicy: policyStatus(wallet.feePolicy),
-        indexerRequests: { ...indexerCounts },
       });
     }
     if (route !== 'POST /balance' && route !== 'POST /submit' && route !== 'POST /relay') {
@@ -173,8 +171,6 @@ export function startServer(cfg: RelayConfig, wallet: RelayWallet): Promise<Rela
         log('info', 'submitted', { rid, txId: r.txId, txHash: r.txHash, feeMultiplier: r.balance ? r.balance.multiplierMilli / 1000 : null, declaredFeeSpecks: r.declaredFeeSpecks, feeRetries: r.feeAttempts.length, ms: Date.now() - startedAt });
         return submitAnswer(r);
       }
-      // The previous transaction's block settles first; the TTL counts from after that wait.
-      const settleWaitMs = await wallet.settled();
       const b = await wallet.balance(bytes, asked);
       const balanceMs = Date.now() - startedAt;
       log('info', 'balanced', {
@@ -184,7 +180,9 @@ export function startServer(cfg: RelayConfig, wallet: RelayWallet): Promise<Rela
         ttl: b.ttl.toISOString(),
         ttlLeftMs: b.ttl.getTime() - Date.now(),
         ms: balanceMs,
-        settleWaitMs,
+        ...(b.dustPassMs === undefined ? {} : { dustPassMs: b.dustPassMs }),
+        stepsMs: b.stepsMs,
+        dustUpdateWaitMs: b.dustUpdateWaitMs,
       });
       if (route === 'POST /balance') {
         return {

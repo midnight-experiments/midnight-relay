@@ -1,10 +1,14 @@
-// The relay's wallet: one wallet-sdk facade (wallet-sdk 2.0.1's set: facade 5.0.1, ledger-v9 1.0.2) with shielded,
-// unshielded and DUST sub-wallets from one seed, plus a snapshot of the synced state on disk.
+// The relay's wallet: one wallet-sdk facade (wallet-sdk 2.0.1's set: facade 5.0.1, ledger-v9 1.0.2) synced and
+// followed from UmbraDB through the vendored sync package (vendor/wallet-sdk-umbradb-sync). Its Dust part syncs by
+// private reads; its unshielded part reads the address's rows and signs; its shielded part is the package's stand-in,
+// which holds no coin and reads nothing. Nothing is saved: every start is a first sync. No request goes to the
+// midnight-indexer (egress.ts refuses one).
 //
 // Balancing follows the facade's usual path: adoptTransaction(bytes, 'Unbound') →
 // balanceUnboundTransaction → signRecipe → finalizeRecipe, with one difference: only DUST is balanced. The relay adds
 // and proves the DUST that pays the fee and never supplies coins. The DUST spend is proved by the relay's own proof
-// server (the facade's provingServerUrl).
+// server (the facade's provingServerUrl). The package dates every DUST spend at the block of its last Dust pass and
+// applies no pass while one is dated and built, so a spend's proof and date come from one state.
 //
 // The fee the DUST spend declares is max(floor, m × estimate) (fee-policy.ts). The wallet SDK declares the fee of the
 // transaction at the latest block's price, times its `feeBlocksMargin` (an exponent in blocks), plus its
@@ -12,22 +16,31 @@
 // the margin at 0 and, for each transaction, sets the overhead to the declared fee minus the estimate. Every fee
 // computation runs inside the server's one-at-a-time queue.
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as Rx from 'rxjs';
 
 import * as ledger from '@midnightntwrk/ledger-v9';
 import { NoOpTransactionHistoryStorage } from '@midnightntwrk/wallet-sdk-abstractions';
 import { MidnightBech32m } from '@midnightntwrk/wallet-sdk-address-format';
-import { DustWallet } from '@midnightntwrk/wallet-sdk-dust-wallet';
-import { coreStateOf } from '@midnightntwrk/wallet-sdk-dust-wallet/v2';
-import { isAwaiting, WalletFacade, type FacadeState } from '@midnightntwrk/wallet-sdk-facade';
+import { DefaultForkSchedule, isAwaiting, WalletFacade, type FacadeState } from '@midnightntwrk/wallet-sdk-facade';
 import { HDWallet, Roles } from '@midnightntwrk/wallet-sdk-hd';
-import { ShieldedWallet } from '@midnightntwrk/wallet-sdk-shielded';
-import { createKeystore, PublicKey, UnshieldedWallet } from '@midnightntwrk/wallet-sdk-unshielded-wallet';
+import {
+  connect,
+  dustPort,
+  makeUmbraBlockDataFetcher,
+  makeUmbraTransactionLifecycleService,
+  UmbraConnectError,
+  UmbraDustWallet,
+  UmbraShieldedStandIn,
+  UmbraUnshieldedWallet,
+  type DustStats,
+  type UmbraConnection,
+  type UnshieldedStats,
+} from '@midnightntwrk/wallet-sdk-umbradb-sync';
+import { createKeystore, PublicKey } from '@midnightntwrk/wallet-sdk-unshielded-wallet';
 
 import type { RelayConfig } from './config.ts';
+import { egressCounts } from './egress.ts';
 import {
   declaredFee,
   declaresEnough,
@@ -40,10 +53,29 @@ import {
 } from './fee-policy.ts';
 import { errorText, log, redact } from './log.ts';
 import { nodeRefusal, refusalText, type NodeRefusal } from './node-refusal.ts';
-import { scaleCompactHex } from './scale.ts';
 
-const STATE_FILE = 'wallet-state.json';
-const STATE_FORMAT = 'umbra-evm-relay-wallet-state';
+/**
+ * The facade requires an indexer address. This one is a closed loopback port, and egress.ts refuses any request to it
+ * before a connection is made: an SDK default left in place fails at once instead of reaching an indexer.
+ */
+const NO_INDEXER = { indexerHttpUrl: 'http://127.0.0.1:9/api/v4/graphql', indexerWsUrl: 'ws://127.0.0.1:9/api/v4/graphql/ws' };
+/** Seconds between two tries of `connect()` after a failure it can retry. */
+const CONNECT_RETRY_SECONDS = 30;
+/** The Dust part reads with or without a match after this long: the grace period, the span a pass covers fees for. */
+const DUST_REFRESH_SECONDS = 10_800;
+
+/** `connect()` failures the relay does not retry: the configuration names the wrong place. */
+const FATAL_CONNECT_CODES = new Set(['wrong-chain', 'module-not-served', 'before-ledger-9']);
+
+/** A `connect()` failure that stops the relay (exit code 2). */
+export class FatalStartError extends Error {
+  override readonly name = 'FatalStartError';
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
 
 /** A failure the HTTP layer maps to a status code; `message` and `fields` are safe to return to the caller. */
 export class RelayError extends Error {
@@ -78,19 +110,14 @@ export function parseTransaction(bytes: Uint8Array, stage: Stage): ledger.Transa
   }
 }
 
-interface DustRoots {
-  commitment: bigint | undefined;
-  generation: bigint | undefined;
-}
-
-/** The SDK's sync position fields: shielded and DUST count indexer ledger events, unshielded counts transactions. */
+/** The SDK's sync position fields: Dust counts UmbraDB block heights, unshielded positions in UmbraDB's changes. */
 const PROGRESS_FIELDS = ['appliedIndex', 'highestIndex', 'highestRelevantIndex', 'highestRelevantWalletIndex', 'appliedId', 'highestTransactionId'] as const;
 
 interface WalletProgress {
   progress: Partial<Record<(typeof PROGRESS_FIELDS)[number], bigint>> & { isConnected: boolean; isStrictlyComplete(): boolean };
 }
 
-/** One wallet's sync position: the indexer event (or transaction) it has applied and the highest it knows of. */
+/** One wallet's sync position: what it has applied and the highest it knows of. */
 function progressOf(w: WalletProgress): Record<string, string | boolean> {
   try {
     const p = w.progress;
@@ -129,17 +156,6 @@ function deriveRoleSeeds(seed: Uint8Array) {
   return result.keys;
 }
 
-interface Snapshot {
-  format: typeof STATE_FORMAT;
-  version: 1;
-  networkId: string;
-  coinPublicKey: string;
-  savedAt: string;
-  shielded: string;
-  unshielded: string;
-  dust: string;
-}
-
 export interface BalanceResult {
   finalized: Uint8Array;
   txHash: string;
@@ -152,6 +168,12 @@ export interface BalanceResult {
   declaredFeeSpecks: bigint;
   /** `m`, in thousandths. */
   multiplierMilli: number;
+  /** How long the Dust pass took that ran before the spend (its date was too old, or its Dust fell short); none ran: undefined. */
+  dustPassMs: number | undefined;
+  /** Each step's time: the estimates and the wait for DUST, the SDK's balancing, signing, proving and binding. */
+  stepsMs: { dust: number; balance: number; sign: number; finalize: number };
+  /** Of those, the time the spends waited for Dust updates already given to the SDK to be applied (the dating gate). */
+  dustUpdateWaitMs: number;
 }
 
 /** A balanced transaction, from its balancing until it is submitted or its TTL has passed: the proved input it was
@@ -208,18 +230,38 @@ function refusedError(error: unknown, node: NodeRefusal | undefined, feeAttempts
   );
 }
 
+type RoleKeys = ReturnType<typeof deriveRoleSeeds>;
+
+/** The package could not date a DUST spend: no pass applied yet, updates not applied in time, or a date too old. */
+function isDatingError(e: unknown): boolean {
+  return /DustDatingError/.test(errorText(e)) || (e instanceof Error && e.name === 'DustDatingError');
+}
+
+/** The package's statistics for /status. */
+interface SyncStats {
+  dust: DustStats;
+  unshielded: UnshieldedStats;
+}
+
 export class RelayWallet {
   #latest: FacadeState | undefined;
   #subscription: Rx.Subscription | undefined;
-  #saveTimer: NodeJS.Timeout | undefined;
   #progressTimer: NodeJS.Timeout | undefined;
   #kept = new Map<string, Kept>();
   /** The facade's cost parameters: the same object the dust wallet reads at each fee computation. */
-  readonly #cost: { feeBlocksMargin: number; additionalFeeOverhead: bigint };
-  /** Resolves when the last submitted transaction has settled for the next DUST spend; never rejects. */
-  #settled: Promise<void> = Promise.resolve();
+  readonly #cost = { feeBlocksMargin: 0, additionalFeeOverhead: 0n };
+  #facade: WalletFacade | undefined;
+  #connection: UmbraConnection | undefined;
+  /** `ok`, `connecting`, or the code of the last `connect()` failure. */
+  #connect = 'connecting';
+  #closed = false;
+  /** The role keys, until the facade holds them. */
+  #keys: RoleKeys | undefined;
+  readonly #sync: SyncStats = {
+    dust: { passes: 0, failedPasses: 0, lastPassHeight: 0, lastPassMs: 0, historyResolved: 0, historyUnresolved: 0 },
+    unshielded: { passes: 0, umbradbRequests: 0, lastPassHeight: 0 },
+  };
   readonly startedAt = new Date();
-  readonly restoredFromDisk: boolean;
   readonly feePolicy: FeePolicy;
   syncedAt: Date | undefined;
   /** `feeRefusals`: submissions the node refused for their fee; `feeRetries`: transactions balanced again and
@@ -227,110 +269,109 @@ export class RelayWallet {
   stats = { balanced: 0, submitted: 0, refused: 0, failed: 0, feeRefusals: 0, feeRetries: 0, acceptedAfterFeeRetry: 0 };
 
   private readonly cfg: RelayConfig;
-  private readonly facade: WalletFacade;
   private readonly signSegment: (payload: Uint8Array) => Promise<ledger.Signature>;
-  private readonly coinPublicKey: string;
+  private readonly unshieldedKeystore: ReturnType<typeof createKeystore>;
 
-  private constructor(
-    cfg: RelayConfig,
-    facade: WalletFacade,
-    signSegment: (payload: Uint8Array) => Promise<ledger.Signature>,
-    coinPublicKey: string,
-    restored: boolean,
-    cost: { feeBlocksMargin: number; additionalFeeOverhead: bigint },
-  ) {
+  /** Derives the role keys from the seed; the caller zeroes the seed after this. Nothing is read yet (`start`). */
+  constructor(cfg: RelayConfig) {
     this.cfg = cfg;
     this.feePolicy = cfg.feePolicy;
-    this.#cost = cost;
-    this.facade = facade;
-    this.signSegment = signSegment;
-    this.coinPublicKey = coinPublicKey;
-    this.restoredFromDisk = restored;
+    this.#keys = deriveRoleSeeds(cfg.seed);
+    this.unshieldedKeystore = createKeystore({ kind: 'schnorr', secret: this.#keys[Roles.NightExternal] }, cfg.networkId);
+    const keystore = this.unshieldedKeystore;
+    this.signSegment = (payload) => keystore.signDataAsync(payload);
   }
 
-  static async open(cfg: RelayConfig): Promise<RelayWallet> {
-    const keys = deriveRoleSeeds(cfg.seed);
-    const networkId = cfg.networkId;
-    const coinPublicKey = ledger.ZswapSecretKeys.fromSeed(keys[Roles.Zswap]).coinPublicKey;
-    const unshieldedKeystore = createKeystore({ kind: 'schnorr', secret: keys[Roles.NightExternal] }, networkId);
+  /** The facade, once `start` has built it. */
+  private get facade(): WalletFacade {
+    if (!this.#facade) throw new RelayError(503, 'the relay wallet is not connected to UmbraDB yet', CONNECT_RETRY_SECONDS);
+    return this.#facade;
+  }
 
-    mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 });
-    const snapshot = readSnapshot(cfg.stateDir, networkId, coinPublicKey);
-
-    const cost = { feeBlocksMargin: 0, additionalFeeOverhead: 0n };
+  /**
+   * Connects to UmbraDB and starts the wallet. A failure that can pass (UmbraDB or the node unreachable, a malformed
+   * answer) is tried again every 30 s, with /status saying why; one that names the wrong place (another chain, a
+   * module not served, a ledger before 9) throws a {@link FatalStartError}.
+   */
+  async start(): Promise<void> {
+    const forks = DefaultForkSchedule;
+    for (;;) {
+      if (this.#closed) return;
+      try {
+        this.#connection = await connect({
+          umbradbUrl: this.cfg.umbradbUrl,
+          nodeRpcUrl: this.cfg.nodeRpcUrl,
+          networkId: this.cfg.networkId,
+          ledger9From: forks.v9,
+          maxBehindBlocks: 5,
+          history: false,
+          shielded: false,
+          // Given here, so a PRIVACY_BLOCKS in the environment cannot delay a change coin.
+          privacyBlocks: [0, 0],
+          refreshSeconds: { dust: DUST_REFRESH_SECONDS },
+          onLog: (line) => log('info', 'umbradb', { component: 'umbradb', line }),
+          onPrivateCall: (call) =>
+            log('info', 'umbradb private call', {
+              component: 'umbradb',
+              module: call.module,
+              table: call.table,
+              height: call.height,
+              requests: call.requests,
+              padding: call.padding,
+              bytesUp: call.bytesUp,
+              bytesDown: call.bytesDown,
+              ms: call.ms,
+            }),
+        });
+        this.#connect = 'ok';
+        break;
+      } catch (e) {
+        const code = e instanceof UmbraConnectError ? e.code : 'error';
+        if (FATAL_CONNECT_CODES.has(code)) throw new FatalStartError(code, errorText(e));
+        this.#connect = code;
+        log('warn', 'UmbraDB connect failed; trying again', { code, error: errorText(e), retrySeconds: CONNECT_RETRY_SECONDS });
+        await delay(CONNECT_RETRY_SECONDS * 1000);
+      }
+    }
+    const connection = this.#connection!;
+    const keys = this.#keys!;
     const configuration = {
-      networkId,
-      indexerClientConnection: { indexerHttpUrl: cfg.indexerHttpUrl, indexerWsUrl: cfg.indexerWsUrl },
-      provingServerUrl: new URL(cfg.proofServerUrl),
-      relayURL: new URL(cfg.nodeWsUrl),
-      costParameters: cost,
+      networkId: this.cfg.networkId,
+      indexerClientConnection: NO_INDEXER,
+      provingServerUrl: new URL(this.cfg.proofServerUrl),
+      relayURL: new URL(this.cfg.nodeWsUrl),
+      costParameters: this.#cost,
       txHistoryStorage: new NoOpTransactionHistoryStorage(),
     };
-
-    const restoredParts = { shielded: false, unshielded: false, dust: false };
     const facade = await WalletFacade.init({
       configuration,
-      shielded: (c) => {
-        if (snapshot) {
-          const r = ShieldedWallet(c).tryRestore(snapshot.shielded);
-          if (r._tag === 'Right') {
-            restoredParts.shielded = true;
-            return r.right;
-          }
-          log('warn', 'shielded snapshot unreadable; syncing from the start', { error: errorText(r.left) });
-        }
-        return ShieldedWallet(c).startWithSeed(keys[Roles.Zswap]);
-      },
-      unshielded: (c) => {
-        if (snapshot) {
-          const r = UnshieldedWallet(c).tryRestore(snapshot.unshielded);
-          if (r._tag === 'Right') {
-            restoredParts.unshielded = true;
-            return r.right;
-          }
-          log('warn', 'unshielded snapshot unreadable; syncing from the start', { error: errorText(r.left) });
-        }
-        return UnshieldedWallet(c).startWithPublicKey(PublicKey.fromKeyStore(unshieldedKeystore));
-      },
-      dust: (c) => {
-        if (snapshot) {
-          const r = DustWallet(c).tryRestore(snapshot.dust);
-          if (r._tag === 'Right') {
-            restoredParts.dust = true;
-            return r.right;
-          }
-          log('warn', 'dust snapshot unreadable; syncing from the start', { error: errorText(r.left) });
-        }
-        return DustWallet(c).startWithSeed(keys[Roles.Dust]);
-      },
+      shielded: (c) => UmbraShieldedStandIn(connection, c).startWithSeed(keys[Roles.Zswap]),
+      unshielded: (c) =>
+        UmbraUnshieldedWallet(connection, c, this.#sync.unshielded).startWithPublicKey(PublicKey.fromKeyStore(this.unshieldedKeystore)),
+      dust: (c) => UmbraDustWallet(connection, dustPort, c, this.#sync.dust).startWithSeed(keys[Roles.Dust]),
+      transactionLifecycleService: makeUmbraTransactionLifecycleService(connection),
+      // Validation's block read, from UmbraDB: no SDK default that reads the indexer is left.
+      fetchBlockData: () => makeUmbraBlockDataFetcher(connection),
     });
     await facade.start({ shielded: keys[Roles.Zswap], unshielded: keys[Roles.NightExternal], dust: keys[Roles.Dust] });
-
-    const signSegment = (payload: Uint8Array) => unshieldedKeystore.signDataAsync(payload);
-    const wallet = new RelayWallet(cfg, facade, signSegment, coinPublicKey, restoredParts.shielded && restoredParts.unshielded && restoredParts.dust, cost);
-    wallet.#subscription = facade.state().subscribe({
+    this.#keys = undefined;
+    this.#facade = facade;
+    this.#subscription = facade.state().subscribe({
       next: (s) => {
-        wallet.#latest = s;
-        if (s.isSynced && !wallet.syncedAt) {
-          wallet.syncedAt = new Date();
-          log('info', 'wallet synced', {
-            ms: wallet.syncedAt.getTime() - wallet.startedAt.getTime(),
-            restoredFromDisk: wallet.restoredFromDisk,
-          });
-          void wallet.persist();
+        this.#latest = s;
+        if (s.isSynced && !this.syncedAt) {
+          this.syncedAt = new Date();
+          log('info', 'wallet synced', { ms: this.syncedAt.getTime() - this.startedAt.getTime() });
         }
       },
       error: (e) => log('error', 'wallet state stream failed', { error: errorText(e) }),
     });
-    wallet.#saveTimer = setInterval(() => void wallet.persist(), cfg.saveIntervalMs);
-    wallet.#saveTimer.unref();
-    // While the first sync runs (on a public network it can take a long time), log where each wallet stands.
-    wallet.#progressTimer = setInterval(() => {
-      const p = wallet.progress();
-      if (p && !wallet.isSynced) log('info', 'sync progress', p);
+    // Until synced, log where each wallet stands once a minute.
+    this.#progressTimer = setInterval(() => {
+      const p = this.progress();
+      if (p && !this.isSynced) log('info', 'sync progress', p);
     }, 60_000);
-    wallet.#progressTimer.unref();
-    return wallet;
+    this.#progressTimer.unref();
   }
 
   get isSynced(): boolean {
@@ -341,40 +382,44 @@ export class RelayWallet {
     const s = this.#latest;
     if (!s) return undefined;
     return {
-      shielded: progressOf(s.shielded as unknown as WalletProgress),
       unshielded: progressOf(s.unshielded as unknown as WalletProgress),
       dust: progressOf(s.dust as unknown as WalletProgress),
     };
   }
 
-  /** Writes the synced state to disk. The snapshots carry no key material (wallet SDK: "A snapshot carries no key
-   *  material by design"); the relay test checks the file for the seed and the role seeds. */
-  async persist(): Promise<void> {
-    const s = this.#latest;
-    if (!s || !s.isSynced) return;
-    try {
-      const snap: Snapshot = {
-        format: STATE_FORMAT,
-        version: 1,
-        networkId: this.cfg.networkId,
-        coinPublicKey: this.coinPublicKey,
-        savedAt: new Date().toISOString(),
-        shielded: s.shielded.serialize(),
-        unshielded: s.unshielded.serialize(),
-        dust: s.dust.serialize(),
-      };
-      const file = path.join(this.cfg.stateDir, STATE_FILE);
-      writeFileSync(`${file}.tmp`, JSON.stringify(snap), { mode: 0o600 });
-      renameSync(`${file}.tmp`, file);
-    } catch (e) {
-      log('warn', 'could not save the wallet state', { error: errorText(e) });
-    }
+  /** What the relay knows of UmbraDB: the height it reached, the connection, the Dust passes and the requests. */
+  #umbradbStatus() {
+    const dust = this.#sync.dust;
+    return {
+      // The highest height either part has read from UmbraDB.
+      head: Math.max(dust.advancedTo ?? 0, dust.lastPassHeight, this.#sync.unshielded.lastPassHeight) || null,
+      connect: this.#connect,
+      dust: {
+        passes: dust.passes,
+        failedPasses: dust.failedPasses,
+        lastPassHeight: dust.lastPassHeight,
+        lastPassMs: dust.lastPassMs,
+        lastPassBlockTime: dust.lastPassBlockTime ?? null,
+        datedSpends: dust.dating?.dated ?? 0,
+        passesForSpends: dust.dating?.passesForSpends ?? 0,
+        updateWaitMs: dust.dating?.updateWaitMs ?? 0,
+      },
+      unshielded: { passes: this.#sync.unshielded.passes, lastPassHeight: this.#sync.unshielded.lastPassHeight },
+      requests: {
+        byArea: structuredClone(egressCounts.umbradb),
+        privateCalls: { ...egressCounts.privateCalls },
+        socketsOpened: egressCounts.umbradbSockets,
+        // Both topic sockets: dust.generations and unshielded.changes.
+        topicFrames: (this.#connection?.topics.stats.frames ?? 0) + (this.#sync.unshielded.follow?.frames ?? 0),
+        refusedElsewhere: egressCounts.refused,
+      },
+    };
   }
 
   status() {
     const s = this.#latest;
     const now = new Date();
-    if (!s) return { synced: false, networkId: this.cfg.networkId };
+    if (!s) return { synced: false, networkId: this.cfg.networkId, startedAt: this.startedAt.toISOString(), umbradb: this.#umbradbStatus() };
     const nightType = ledger.nativeToken().raw;
     const dustSpecks = s.dust.balance(now);
     return {
@@ -382,9 +427,7 @@ export class RelayWallet {
       networkId: this.cfg.networkId,
       startedAt: this.startedAt.toISOString(),
       syncedAt: this.syncedAt?.toISOString() ?? null,
-      restoredFromDisk: this.restoredFromDisk,
       addresses: {
-        shielded: MidnightBech32m.encode(this.cfg.networkId, s.shielded.address).asString(),
         unshielded: MidnightBech32m.encode(this.cfg.networkId, s.unshielded.address).asString(),
         dust: MidnightBech32m.encode(this.cfg.networkId, s.dust.address).asString(),
       },
@@ -393,103 +436,22 @@ export class RelayWallet {
         dust: dustText(dustSpecks),
         dustSpecks: dustSpecks.toString(),
         unshielded: Object.fromEntries(Object.entries(s.unshielded.balances).map(([k, v]) => [k, v.toString()])),
-        shielded: Object.fromEntries(Object.entries(s.shielded.balances).map(([k, v]) => [k, v.toString()])),
       },
       coins: {
         dustAvailable: s.dust.availableCoins.length,
         dustPending: s.dust.pendingCoins.length,
-        shieldedAvailable: s.shielded.availableCoins.length,
         unshieldedAvailable: s.unshielded.availableCoins.length,
       },
       // Transactions the wallet balanced, finalized or submitted and still awaits an answer for.
       pendingTransactions: s.lifecycle.filter(isAwaiting).length,
       progress: this.progress(),
+      umbradb: this.#umbradbStatus(),
     };
   }
 
   #requireSynced(): void {
+    if (!this.#facade) throw new RelayError(503, 'the relay wallet is not connected to UmbraDB yet', CONNECT_RETRY_SECONDS);
     if (!this.isSynced) throw new RelayError(503, 'the relay wallet is not synced yet', 10);
-  }
-
-  /** The wallet's own DUST roots, from its ledger-v9 DUST state (the dust wallet's V2 variant); none before that
-   *  variant runs. */
-  #localDustRoots(): DustRoots | undefined {
-    const dust = this.#latest?.dust;
-    if (!dust) return undefined;
-    const core = coreStateOf(dust);
-    if (core._tag !== 'Some') return undefined;
-    const local = core.value.state;
-    return { commitment: local.commitmentTreeRoot(), generation: local.generatingTreeRoot() };
-  }
-
-  /** One indexer read: the block that holds `txId` (if indexed yet) and the latest block with its DUST roots. */
-  async #indexerAfter(txId: string): Promise<{ txHeight: number | undefined; latestHeight: number; roots: DustRoots | undefined } | undefined> {
-    try {
-      const res = await fetch(this.cfg.indexerHttpUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          query: `query($offset: TransactionOffset!) {
-            transactions(offset: $offset) { block { height } }
-            block { height dustCommitmentMerkleTreeRoot dustGenerationMerkleTreeRoot } }`,
-          variables: { offset: { identifier: txId } },
-        }),
-      });
-      const j = (await res.json()) as {
-        data?: {
-          transactions?: { block?: { height?: number } }[];
-          block?: { height?: number; dustCommitmentMerkleTreeRoot?: string; dustGenerationMerkleTreeRoot?: string };
-        };
-      };
-      const b = j.data?.block;
-      if (typeof b?.height !== 'number') return undefined;
-      const commitment = b.dustCommitmentMerkleTreeRoot ? scaleCompactHex(b.dustCommitmentMerkleTreeRoot) : undefined;
-      const generation = b.dustGenerationMerkleTreeRoot ? scaleCompactHex(b.dustGenerationMerkleTreeRoot) : undefined;
-      return {
-        txHeight: j.data?.transactions?.[0]?.block?.height,
-        latestHeight: b.height,
-        roots: commitment === undefined || generation === undefined ? undefined : { commitment, generation },
-      };
-    } catch {
-      return undefined;
-    }
-  }
-
-  /**
-   * Resolves once the block that holds `txId` has settled for the next DUST spend: the indexer has a later block, and
-   * the wallet's DUST roots equal those of the indexer's latest block (when the indexer reports them).
-   *
-   * Why: the wallet SDK proves a DUST spend against the wallet's current DUST trees but dates it (`ctime`) with the
-   * indexer's latest block, and the node checks the proof against its own trees at that time. When the newest block
-   * is one that changed the DUST trees, the wallet and the indexer can each have it or not, and a spend balanced then
-   * is refused as an invalid DUST spend proof (custom error 170). The relay's own previous transaction makes the newest
-   * block such a block, at exactly the moment the next request leaves the queue. Gives up after 20 s.
-   */
-  async #settleAfter(txId: string): Promise<void> {
-    const started = Date.now();
-    for (;;) {
-      const r = await this.#indexerAfter(txId);
-      const local = this.#localDustRoots();
-      if (r?.txHeight !== undefined && r.latestHeight > r.txHeight) {
-        const same = r.roots === undefined || (local !== undefined && local.commitment === r.roots.commitment && local.generation === r.roots.generation);
-        if (same) {
-          log('info', 'settled', { txId, txHeight: r.txHeight, latestHeight: r.latestHeight, ms: Date.now() - started });
-          return;
-        }
-      }
-      if (Date.now() - started >= 20_000) {
-        log('warn', 'the previous transaction did not settle within 20 s; balancing anyway', { txId });
-        return;
-      }
-      await delay(250);
-    }
-  }
-
-  /** Waits until the relay's last submitted transaction has settled (see #settleAfter); returns how long it waited. */
-  async settled(): Promise<number> {
-    const started = Date.now();
-    await this.#settled;
-    return Date.now() - started;
   }
 
   /** Runs `fn` with the facade's `additionalFeeOverhead` set to `overhead`, and sets it back to 0. */
@@ -522,6 +484,7 @@ export class RelayWallet {
           // The SDK adds the overhead to the fee of the user's part alone too, and the ledger refuses a negative fee.
           throw new RelayError(422, `the fee to declare at multiplier ${multiplierMilli / 1000} is below what this transaction's own part pays: ${errorText(e)}`);
         }
+        if (isDatingError(e)) throw new RelayError(503, `the DUST spend cannot be dated yet: ${errorText(e)}`, 10);
         if (!/insufficient funds|could not balance dust/i.test(errorText(e))) {
           throw new RelayError(422, `the fee cannot be estimated: ${errorText(e)}`);
         }
@@ -530,6 +493,8 @@ export class RelayWallet {
       waited = true;
       if (Date.now() >= deadline) throw new RelayError(503, 'the relay wallet has not enough DUST for the fee', 30);
       await delay(Math.min(2_000, Math.max(0, deadline - Date.now())));
+      // No estimate starts past the deadline: one would run the SDK's balancing again, and maybe a Dust pass.
+      if (Date.now() >= deadline) throw new RelayError(503, 'the relay wallet has not enough DUST for the fee', 30);
     }
   }
 
@@ -541,12 +506,16 @@ export class RelayWallet {
   async balance(bytes: Uint8Array, askedTtl: Date | undefined, multiplierMilli = this.feePolicy.startMilli): Promise<BalanceResult> {
     parseTransaction(bytes, 'Unbound');
     this.#requireSynced();
+    const passesBefore = this.#sync.dust.dating?.passesForSpends ?? 0;
+    const updateWaitBefore = this.#sync.dust.dating?.updateWaitMs ?? 0;
+    const t0 = Date.now();
     const ttl = ttlFor(askedTtl, this.cfg.txTtlMs);
     // No facade.validateTransaction here: it checks against a ledger state built from the ledger parameters alone,
     // with no contracts in it, so it refuses every contract call ("call to non-existant contract"). The node is the
     // judge; a refused transaction pays no fee, and its DUST is released below.
     const handle = this.facade.adoptTransaction(bytes, 'Unbound');
     let estimate = await this.#waitForDust(handle, ttl, multiplierMilli);
+    const t1 = Date.now();
     // The balance declares its own fee plus the overhead set from the estimate. That fee can differ from the estimate:
     // a block with another price can come in between, and the DUST spend the SDK builds for the fee to declare can
     // differ in size from the one it estimated with (the fee moved by about 0.00001 DUST either way on the localnet).
@@ -558,6 +527,7 @@ export class RelayWallet {
       try {
         recipe = await this.#withOverhead(overhead, () => this.facade.balanceUnboundTransaction(handle, { ttl, tokenKindsToBalance: ['dust'] }));
       } catch (e) {
+        if (isDatingError(e)) throw new RelayError(503, `the DUST spend cannot be dated yet: ${errorText(e)}`, 10);
         throw new RelayError(422, `the transaction cannot be balanced: ${errorText(e)}`);
       }
       let declared: bigint;
@@ -587,6 +557,7 @@ export class RelayWallet {
         log('warn', 'revert after a failed balancing failed', { error: errorText(r) }));
       estimate = priced;
     }
+    const t2 = Date.now();
     let signed: Awaited<ReturnType<WalletFacade['signRecipe']>>;
     try {
       signed = await this.facade.signRecipe(recipe, this.signSegment);
@@ -596,6 +567,7 @@ export class RelayWallet {
       throw new RelayError(502, `the DUST spend could not be proved or bound: ${errorText(e)}`);
     }
     // A failed finalizeRecipe gives every part of the recipe back itself.
+    const t3 = Date.now();
     let finalized: Awaited<ReturnType<WalletFacade['finalizeRecipe']>>;
     try {
       finalized = await this.facade.finalizeRecipe(signed);
@@ -613,6 +585,9 @@ export class RelayWallet {
         estimatedFeeSpecks: estimate,
         declaredFeeSpecks: declaredFeeOf(tx),
         multiplierMilli,
+        dustPassMs: (this.#sync.dust.dating?.passesForSpends ?? 0) > passesBefore ? this.#sync.dust.lastPassMs : undefined,
+        stepsMs: { dust: t1 - t0, balance: t2 - t1, sign: t3 - t2, finalize: Date.now() - t3 },
+        dustUpdateWaitMs: (this.#sync.dust.dating?.updateWaitMs ?? 0) - updateWaitBefore,
       };
       this.stats.balanced++;
       this.#keep(bytes, askedTtl, result, finalized);
@@ -695,7 +670,6 @@ export class RelayWallet {
         },
         rebalance: async (multiplierMilli) => {
           this.stats.feeRetries++;
-          await this.settled();
           const b = await this.balance(kept!.unbound, kept!.askedTtl, multiplierMilli);
           this.#take(b.txHash);
           const { finalized: _bytes, ...balance } = b;
@@ -711,7 +685,6 @@ export class RelayWallet {
       });
       this.stats.submitted++;
       if (r.refusedForFee.length > 0) this.stats.acceptedAfterFeeRetry++;
-      this.#settled = this.#settleAfter(r.txId);
       return {
         txId: r.txId,
         txHash: r.accepted.txHash,
@@ -729,37 +702,10 @@ export class RelayWallet {
   }
 
   async close(): Promise<void> {
-    if (this.#saveTimer) clearInterval(this.#saveTimer);
+    this.#closed = true;
     if (this.#progressTimer) clearInterval(this.#progressTimer);
-    await this.persist();
     this.#subscription?.unsubscribe();
-    await this.facade.stop();
+    await this.#facade?.stop();
+    await this.#connection?.close();
   }
 }
-
-function readSnapshot(stateDir: string, networkId: string, coinPublicKey: string): Snapshot | undefined {
-  let text: string;
-  try {
-    text = readFileSync(path.join(stateDir, STATE_FILE), 'utf8');
-  } catch {
-    return undefined;
-  }
-  try {
-    const s = JSON.parse(text) as Snapshot;
-    if (s.format !== STATE_FORMAT || s.version !== 1) throw new Error('unknown format');
-    if (s.networkId !== networkId) {
-      log('warn', 'the saved wallet state is for another network; syncing from the start', { saved: s.networkId });
-      return undefined;
-    }
-    if (s.coinPublicKey !== coinPublicKey) {
-      log('warn', 'the saved wallet state belongs to another wallet; syncing from the start');
-      return undefined;
-    }
-    log('info', 'restoring the saved wallet state', { savedAt: s.savedAt });
-    return s;
-  } catch (e) {
-    log('warn', 'the saved wallet state is unreadable; syncing from the start', { error: errorText(e) });
-    return undefined;
-  }
-}
-

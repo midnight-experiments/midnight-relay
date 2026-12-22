@@ -1,6 +1,6 @@
 // JSON-lines log on stdout. Every line passes through `redact`, which removes each registered secret (the bearer
-// token, the Blockfrost project id, the indexer URLs) wherever it appears,
-// including inside error messages that quote a URL. The mnemonic and the seed are never handed to the logger.
+// token, the UmbraDB URL in its http and ws forms) wherever it appears, including inside error messages that quote a
+// URL. The mnemonic and the seed are never handed to the logger.
 
 const secrets = new Set<string>();
 
