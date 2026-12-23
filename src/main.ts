@@ -50,7 +50,10 @@ async function stop(signal: string, code = 0): Promise<void> {
 process.on('SIGINT', () => void stop('SIGINT'));
 process.on('SIGTERM', () => void stop('SIGTERM'));
 
-wallet.start().catch((e: unknown) => {
+wallet.start((error) => {
+  log('error', 'the connection to UmbraDB ended: the relay stops, and a new start syncs again', { code: error.code, error: error.message });
+  void stop('connection ended', 1);
+}).catch((e: unknown) => {
   if (e instanceof FatalStartError) {
     log('error', 'UmbraDB refused: the relay stops', { code: e.code, error: e.message });
     void stop('fatal start', 2);

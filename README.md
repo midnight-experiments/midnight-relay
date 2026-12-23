@@ -90,10 +90,12 @@ logs each part's position once a minute (`sync progress`). It keeps no wallet st
 nothing, which takes about 4 seconds on Preprod (one Dust pass and the wallet's NIGHT). While UmbraDB or the node
 cannot be reached, or UmbraDB answers what the relay cannot read, the relay tries again every 30 seconds
 (`umbradb.connect` in `/status` names the failure). It exits with code 2 when UmbraDB does not serve a module the
-relay needs, when UmbraDB and the node name two different chains, or when the chain is below ledger 9. Once synced, it follows UmbraDB's topics socket and runs a Dust pass on a new generation, before
-a spend that needs one, and at least every 3 hours (the DUST grace period); each pass sends about 8 MB of private
-queries on Preprod. On a host whose IPv6 addresses change while the relay runs, start Node with
-`--dns-result-order=ipv4first`.
+relay needs, when UmbraDB and the node name two different chains, or when the chain is below ledger 9. Once synced, it
+follows UmbraDB's topics socket and runs a Dust pass on a new generation, before a spend that needs one, and about
+every 1 h 45 min, before its DUST is too old to pay with (3 hours, the DUST grace period); each pass sends about 8 MB
+of private queries on Preprod. If the chain moves to another protocol version, or UmbraDB to another chain, the relay
+exits with code 1: the service that runs it has to start it again, and it syncs anew. On a host whose IPv6 addresses
+change while the relay runs, start Node with `--dns-result-order=ipv4first`.
 
 The logs are JSON lines on stdout. They never contain the mnemonic, a key, the token or the UmbraDB URL. The node and
 proof server are logged by their scheme, host and port only. UmbraDB's own events (Dust passes, private calls) are
@@ -132,12 +134,11 @@ part pays less than the difference cannot be balanced, and `/balance` or `/relay
 balanced at 0.5; a counter call cannot.
 
 The log shows each step: `balanced` (`estimatedFeeSpecks`, `declaredFeeSpecks`, `feeMultiplier`, and `stepsMs`, the
-time of each part of the balance: `dust` for the estimates and any wait for DUST, `balance`, `sign`, `finalize` for the
-proof and binding; `dustUpdateWaitMs`, the part of it spent waiting for the DUST updates read before the spend to be applied),
-`refused for its fee` (the multiplier, the declared fee, the node's answer, the retries left), `balanced again for the fee`, and
-`submitted` (`feeRetries`). `/status` counts `feeRefusals` (submissions refused for their fee), `feeRetries`
-(transactions balanced again and submitted) and `acceptedAfterFeeRetry`, and reports the policy (`feePolicy`: `floorDust`,
-`multiplier`, `multiplierCap`, `steps`).
+time of each part of the balance: `dust` for the estimates and any wait for DUST, `balance`, `sign`, `finalize` for
+the proof and binding), `refused for its fee` (the multiplier, the declared fee, the node's answer, the retries left),
+`balanced again for the fee`, and `submitted` (`feeRetries`). `/status` counts `feeRefusals` (submissions refused for
+their fee), `feeRetries` (transactions balanced again and submitted) and `acceptedAfterFeeRetry`, and reports the
+policy (`feePolicy`: `floorDust`, `multiplier`, `multiplierCap`, `steps`).
 
 ## Run
 
@@ -160,10 +161,10 @@ At start the relay checks that the UmbraDB it reads serves, on the relay's netwo
 - `mod-dust` with its four file modules (`mod-dust-spends`, `mod-dust-first-coins`, `mod-dust-paths`,
   `mod-dust-generation-paths`): the wallet's DUST, by private sync.
 
-`mod-shielded` is not needed. The wallet's DUST and NIGHT are read through
-`@midnightntwrk/wallet-sdk-umbradb-sync`, a package that has no release yet: `vendor/wallet-sdk-umbradb-sync/` holds a
-copy, its source and its build, and `vendor/wallet-sdk-umbradb-sync/SOURCE` names where it was copied from. Rebuild
-its `dist/` with `npm run build:vendor` after a change to its source.
+`mod-shielded` is not needed. The wallet's DUST and NIGHT are read through one package on top of the official wallet
+SDK, `@midnightntwrk/wallet-sdk-umbradb-sync`. It is not on npm yet: `package.json` names its file in a release of
+[umbra-midnight-wallet-poc](https://github.com/midnight-experiments/umbra-midnight-wallet-poc), where its source is, and
+`package-lock.json` pins that file by its hash.
 
 ## Tests
 
@@ -175,7 +176,7 @@ for the UmbraDB provider; `scripts/apply-patches.mjs`, also before `npm run type
   settings the relay refuses, the UmbraDB URL, a start against an unreachable UmbraDB and against one on another chain,
   redaction, origins, the fee policy and its settings, which refusals are for the fee, the fallback's steps, the node's
   refusal in a 502 answer, and that no indexer package is listed or imported. `test/egress.test.ts` covers the
-  connection guard, `test/dust-dating.test.ts` the package's fee dating.
+  connection guard. The sync package's own tests cover the dates of its fees.
 - The other suites need the localnet in `test/localnet/` (see its README): a node, UmbraDB with its PostgreSQL, and
   the two proof servers, the relay's and the user's. Give them the ports through `AA00083_RUN_ENV=<path to run.env>`.
   Inside a container on the compose network, use `TEST_NODE_URL`, `TEST_UMBRADB_URL`, `TEST_RELAY_PROOF_SERVER` and
@@ -192,6 +193,8 @@ for the UmbraDB provider; `scripts/apply-patches.mjs`, also before `npm run type
     refusal for another reason answered at once.
   - `back-to-back.test.ts`: twenty transactions through `/relay`, each posted as soon as the one before is answered;
     none may be refused.
+  - `umbradb-faults.test.ts`: a Dust read that fails while a fee is built is answered 503, and the relay stops with code 1
+    when the chain moves to another protocol version.
   - `proof-server-browser.test.ts`: a page at `http://localhost:<port>` in headless Chromium sends midnight-js's
     proof requests to the user's proof server. It needs `TEST_CHROMIUM` or Playwright's cached headless shell. In a
     container, also set `TEST_CHROMIUM_NO_SANDBOX=1`.

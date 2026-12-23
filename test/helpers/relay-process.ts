@@ -31,6 +31,8 @@ export interface RelayProcess {
   lines: LogLine[];
   status(token?: string): Promise<Record<string, any>>;
   stop(): Promise<number | null>;
+  /** The first `/status` whose `umbradb.connect` is `state`, or the last one read when none is within 30 s. */
+  connectState(state: string, token?: string): Promise<Record<string, any>>;
   /** The relay's connection attempts that went anywhere but UmbraDB, the node and its proof server. */
   connectionsOutside(): ConnectionEntry[];
 }
@@ -145,10 +147,8 @@ export async function startRelay(o: StartOptions): Promise<RelayProcess> {
   const exited = new Promise<number | null>((res) => child.on('exit', (code) => res(code)));
   void exited.then((code) => rejectPort(new Error(`the relay exited (${code}) before listening: ${raw.slice(-5).join(' | ')}`)));
 
-  const port = await Promise.race([
-    portPromise,
-    new Promise<number>((_, rej) => setTimeout(() => rej(new Error('the relay did not listen within 60 s')), 60_000)),
-  ]);
+  const late = setTimeout(() => rejectPort(new Error('the relay did not listen within 60 s')), 60_000);
+  const port = await portPromise.finally(() => clearTimeout(late));
   const url = `http://127.0.0.1:${port}`;
   const status = async (token?: string) => {
     const res = await fetch(`${url}/status`, { headers: token ? { authorization: `Bearer ${token}` } : {} });
@@ -165,6 +165,14 @@ export async function startRelay(o: StartOptions): Promise<RelayProcess> {
       if (child.exitCode !== null) return child.exitCode;
       child.kill('SIGTERM');
       return exited;
+    },
+    connectState: async (state, token) => {
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        const s = await status(token);
+        if (s.umbradb?.connect === state || Date.now() > deadline) return s;
+        await new Promise((r) => setTimeout(r, 200));
+      }
     },
     connectionsOutside: () => placesOutside(readConnectionLog(connectionLog), allowedPlaces(o.env)),
   };

@@ -1,7 +1,7 @@
 // The relay's wallet: one wallet-sdk facade (wallet-sdk 2.0.1's set: facade 5.0.1, ledger-v9 1.0.2) synced and
-// followed from UmbraDB through the vendored sync package (vendor/wallet-sdk-umbradb-sync). Its Dust part syncs by
-// private reads; its unshielded part reads the address's rows and signs; its shielded part is the package's stand-in,
-// which holds no coin and reads nothing. Nothing is saved: every start is a first sync. No request goes to the
+// followed from UmbraDB through @midnightntwrk/wallet-sdk-umbradb-sync. Its Dust part syncs by private reads; its
+// unshielded part reads the address's rows and signs; its shielded part is left out (`shielded: false`): it holds no
+// coin and reads nothing. Nothing is saved: every start is a first sync. No request goes to the
 // midnight-indexer (egress.ts refuses one).
 //
 // Balancing follows the facade's usual path: adoptTransaction(bytes, 'Unbound') →
@@ -26,16 +26,13 @@ import { DefaultForkSchedule, isAwaiting, WalletFacade, type FacadeState } from 
 import { HDWallet, Roles } from '@midnightntwrk/wallet-sdk-hd';
 import {
   connect,
-  dustPort,
-  makeUmbraBlockDataFetcher,
-  makeUmbraTransactionLifecycleService,
-  UmbraConnectError,
-  UmbraDustWallet,
-  UmbraShieldedStandIn,
-  UmbraUnshieldedWallet,
-  type DustStats,
+  ConnectError,
+  DustTooOldError,
+  indexerPlaceholder,
+  PassFailedError,
+  umbraWallet,
+  type PassReport,
   type UmbraConnection,
-  type UnshieldedStats,
 } from '@midnightntwrk/wallet-sdk-umbradb-sync';
 import { createKeystore, PublicKey } from '@midnightntwrk/wallet-sdk-unshielded-wallet';
 
@@ -54,15 +51,8 @@ import {
 import { errorText, log, redact } from './log.ts';
 import { nodeRefusal, refusalText, type NodeRefusal } from './node-refusal.ts';
 
-/**
- * The facade requires an indexer address. This one is a closed loopback port, and egress.ts refuses any request to it
- * before a connection is made: an SDK default left in place fails at once instead of reaching an indexer.
- */
-const NO_INDEXER = { indexerHttpUrl: 'http://127.0.0.1:9/api/v4/graphql', indexerWsUrl: 'ws://127.0.0.1:9/api/v4/graphql/ws' };
 /** Seconds between two tries of `connect()` after a failure it can retry. */
 const CONNECT_RETRY_SECONDS = 30;
-/** The Dust part reads with or without a match after this long: the grace period, the span a pass covers fees for. */
-const DUST_REFRESH_SECONDS = 10_800;
 
 /** `connect()` failures the relay does not retry: the configuration names the wrong place. */
 const FATAL_CONNECT_CODES = new Set(['wrong-chain', 'module-not-served', 'before-ledger-9']);
@@ -172,8 +162,6 @@ export interface BalanceResult {
   dustPassMs: number | undefined;
   /** Each step's time: the estimates and the wait for DUST, the SDK's balancing, signing, proving and binding. */
   stepsMs: { dust: number; balance: number; sign: number; finalize: number };
-  /** Of those, the time the spends waited for Dust updates already given to the SDK to be applied (the dating gate). */
-  dustUpdateWaitMs: number;
 }
 
 /** A balanced transaction, from its balancing until it is submitted or its TTL has passed: the proved input it was
@@ -232,15 +220,15 @@ function refusedError(error: unknown, node: NodeRefusal | undefined, feeAttempts
 
 type RoleKeys = ReturnType<typeof deriveRoleSeeds>;
 
-/** The package could not date a DUST spend: no pass applied yet, updates not applied in time, or a date too old. */
+/**
+ * The package could not date a DUST spend, for a reason that can pass: its Dust is too old and the pass that was to
+ * renew it was no newer or failed, or UmbraDB did not answer a read (the package's `Umbra…Error`s).
+ */
 function isDatingError(e: unknown): boolean {
-  return /DustDatingError/.test(errorText(e)) || (e instanceof Error && e.name === 'DustDatingError');
-}
-
-/** The package's statistics for /status. */
-interface SyncStats {
-  dust: DustStats;
-  unshielded: UnshieldedStats;
+  for (let at = e; at instanceof Error; at = at.cause) {
+    if (at instanceof DustTooOldError || at instanceof PassFailedError || /^Umbra\w+Error$/.test(at.name)) return true;
+  }
+  return false;
 }
 
 export class RelayWallet {
@@ -257,10 +245,9 @@ export class RelayWallet {
   #closed = false;
   /** The role keys, until the facade holds them. */
   #keys: RoleKeys | undefined;
-  readonly #sync: SyncStats = {
-    dust: { passes: 0, failedPasses: 0, lastPassHeight: 0, lastPassMs: 0, historyResolved: 0, historyUnresolved: 0 },
-    unshielded: { passes: 0, umbradbRequests: 0, lastPassHeight: 0 },
-  };
+  /** The Dust passes, for /status. */
+  readonly #dust = { passes: 0, failedPasses: 0, lastPassHeight: 0, lastPassMs: 0, lastPassBlockTime: null as string | null, passesForSpends: 0 };
+  #topicFrames = 0;
   readonly startedAt = new Date();
   readonly feePolicy: FeePolicy;
   syncedAt: Date | undefined;
@@ -292,8 +279,11 @@ export class RelayWallet {
    * Connects to UmbraDB and starts the wallet. A failure that can pass (UmbraDB or the node unreachable, a malformed
    * answer) is tried again every 30 s, with /status saying why; one that names the wrong place (another chain, a
    * module not served, a ledger before 9) throws a {@link FatalStartError}.
+   *
+   * @param onEnd Called when the connection ends by itself: UmbraDB serves another chain, or the chain moved to another
+   *   protocol version. The wallet stays unsynced from then on; a new start builds it again.
    */
-  async start(): Promise<void> {
+  async start(onEnd: (error: ConnectError) => void): Promise<void> {
     const forks = DefaultForkSchedule;
     for (;;) {
       if (this.#closed) return;
@@ -307,26 +297,17 @@ export class RelayWallet {
           history: false,
           shielded: false,
           // Given here, so a PRIVACY_BLOCKS in the environment cannot delay a change coin.
-          privacyBlocks: [0, 0],
-          refreshSeconds: { dust: DUST_REFRESH_SECONDS },
+          privacyBlocks: '0 0',
+          // Renews the Dust before it is too old to pay with, so a fee rarely waits for a pass.
+          dustAutoRead: true,
           onLog: (line) => log('info', 'umbradb', { component: 'umbradb', line }),
-          onPrivateCall: (call) =>
-            log('info', 'umbradb private call', {
-              component: 'umbradb',
-              module: call.module,
-              table: call.table,
-              height: call.height,
-              requests: call.requests,
-              padding: call.padding,
-              bytesUp: call.bytesUp,
-              bytesDown: call.bytesDown,
-              ms: call.ms,
-            }),
+          onPass: (pass) => this.#passed(pass),
+          onPrivateCall: (call) => log('info', 'umbradb private call', { component: 'umbradb', ...call }),
         });
         this.#connect = 'ok';
         break;
       } catch (e) {
-        const code = e instanceof UmbraConnectError ? e.code : 'error';
+        const code = e instanceof ConnectError ? e.code : 'error';
         if (FATAL_CONNECT_CODES.has(code)) throw new FatalStartError(code, errorText(e));
         this.#connect = code;
         log('warn', 'UmbraDB connect failed; trying again', { code, error: errorText(e), retrySeconds: CONNECT_RETRY_SECONDS });
@@ -334,10 +315,20 @@ export class RelayWallet {
       }
     }
     const connection = this.#connection!;
+    connection.onEnd((error) => {
+      this.#connect = error.code;
+      onEnd(error);
+    });
+    connection.topics.heights((event) => {
+      if (event.kind === 'frame') this.#topicFrames++;
+    });
+    const umbra = umbraWallet(connection);
     const keys = this.#keys!;
     const configuration = {
       networkId: this.cfg.networkId,
-      indexerClientConnection: NO_INDEXER,
+      // The facade requires an indexer address. This one is a closed loopback port, and egress.ts refuses any request to it
+      // before a connection is made: an SDK default left in place fails at once instead of reaching an indexer.
+      indexerClientConnection: indexerPlaceholder,
       provingServerUrl: new URL(this.cfg.proofServerUrl),
       relayURL: new URL(this.cfg.nodeWsUrl),
       costParameters: this.#cost,
@@ -345,13 +336,12 @@ export class RelayWallet {
     };
     const facade = await WalletFacade.init({
       configuration,
-      shielded: (c) => UmbraShieldedStandIn(connection, c).startWithSeed(keys[Roles.Zswap]),
-      unshielded: (c) =>
-        UmbraUnshieldedWallet(connection, c, this.#sync.unshielded).startWithPublicKey(PublicKey.fromKeyStore(this.unshieldedKeystore)),
-      dust: (c) => UmbraDustWallet(connection, dustPort, c, this.#sync.dust).startWithSeed(keys[Roles.Dust]),
-      transactionLifecycleService: makeUmbraTransactionLifecycleService(connection),
+      shielded: (c) => umbra.shielded(c).startWithSeed(keys[Roles.Zswap]),
+      unshielded: (c) => umbra.unshielded(c).startWithPublicKey(PublicKey.fromKeyStore(this.unshieldedKeystore)),
+      dust: (c) => umbra.dust(c).startWithSeed(keys[Roles.Dust]),
+      transactionLifecycleService: umbra.transactionLifecycleService,
       // Validation's block read, from UmbraDB: no SDK default that reads the indexer is left.
-      fetchBlockData: () => makeUmbraBlockDataFetcher(connection),
+      fetchBlockData: umbra.fetchBlockData,
     });
     await facade.start({ shielded: keys[Roles.Zswap], unshielded: keys[Roles.NightExternal], dust: keys[Roles.Dust] });
     this.#keys = undefined;
@@ -387,30 +377,32 @@ export class RelayWallet {
     };
   }
 
+  /** Counts a Dust pass, the only private reads the relay makes. */
+  #passed(pass: PassReport): void {
+    const dust = this.#dust;
+    if (pass.outcome !== 'taken') {
+      dust.failedPasses++;
+      return;
+    }
+    dust.passes++;
+    dust.lastPassHeight = pass.height;
+    dust.lastPassMs = Math.round(pass.ms);
+    dust.lastPassBlockTime = new Date(pass.blockTimeMs).toISOString();
+    if (pass.reason === 'spend') dust.passesForSpends++;
+  }
+
   /** What the relay knows of UmbraDB: the height it reached, the connection, the Dust passes and the requests. */
   #umbradbStatus() {
-    const dust = this.#sync.dust;
     return {
-      // The highest height either part has read from UmbraDB.
-      head: Math.max(dust.advancedTo ?? 0, dust.lastPassHeight, this.#sync.unshielded.lastPassHeight) || null,
+      // The highest block read from UmbraDB.
+      head: this.#connection?.blocks.height ?? null,
       connect: this.#connect,
-      dust: {
-        passes: dust.passes,
-        failedPasses: dust.failedPasses,
-        lastPassHeight: dust.lastPassHeight,
-        lastPassMs: dust.lastPassMs,
-        lastPassBlockTime: dust.lastPassBlockTime ?? null,
-        datedSpends: dust.dating?.dated ?? 0,
-        passesForSpends: dust.dating?.passesForSpends ?? 0,
-        updateWaitMs: dust.dating?.updateWaitMs ?? 0,
-      },
-      unshielded: { passes: this.#sync.unshielded.passes, lastPassHeight: this.#sync.unshielded.lastPassHeight },
+      dust: { ...this.#dust },
       requests: {
         byArea: structuredClone(egressCounts.umbradb),
         privateCalls: { ...egressCounts.privateCalls },
         socketsOpened: egressCounts.umbradbSockets,
-        // Both topic sockets: dust.generations and unshielded.changes.
-        topicFrames: (this.#connection?.topics.stats.frames ?? 0) + (this.#sync.unshielded.follow?.frames ?? 0),
+        topicFrames: this.#topicFrames,
         refusedElsewhere: egressCounts.refused,
       },
     };
@@ -506,8 +498,7 @@ export class RelayWallet {
   async balance(bytes: Uint8Array, askedTtl: Date | undefined, multiplierMilli = this.feePolicy.startMilli): Promise<BalanceResult> {
     parseTransaction(bytes, 'Unbound');
     this.#requireSynced();
-    const passesBefore = this.#sync.dust.dating?.passesForSpends ?? 0;
-    const updateWaitBefore = this.#sync.dust.dating?.updateWaitMs ?? 0;
+    const passesBefore = this.#dust.passesForSpends;
     const t0 = Date.now();
     const ttl = ttlFor(askedTtl, this.cfg.txTtlMs);
     // No facade.validateTransaction here: it checks against a ledger state built from the ledger parameters alone,
@@ -585,9 +576,8 @@ export class RelayWallet {
         estimatedFeeSpecks: estimate,
         declaredFeeSpecks: declaredFeeOf(tx),
         multiplierMilli,
-        dustPassMs: (this.#sync.dust.dating?.passesForSpends ?? 0) > passesBefore ? this.#sync.dust.lastPassMs : undefined,
+        dustPassMs: this.#dust.passesForSpends > passesBefore ? this.#dust.lastPassMs : undefined,
         stepsMs: { dust: t1 - t0, balance: t2 - t1, sign: t3 - t2, finalize: Date.now() - t3 },
-        dustUpdateWaitMs: (this.#sync.dust.dating?.updateWaitMs ?? 0) - updateWaitBefore,
       };
       this.stats.balanced++;
       this.#keep(bytes, askedTtl, result, finalized);

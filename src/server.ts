@@ -182,7 +182,6 @@ export function startServer(cfg: RelayConfig, wallet: RelayWallet): Promise<Rela
         ms: balanceMs,
         ...(b.dustPassMs === undefined ? {} : { dustPassMs: b.dustPassMs }),
         stepsMs: b.stepsMs,
-        dustUpdateWaitMs: b.dustUpdateWaitMs,
       });
       if (route === 'POST /balance') {
         return {

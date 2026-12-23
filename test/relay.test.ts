@@ -333,7 +333,8 @@ describe('the relay on the localnet', { skip }, () => {
       });
       assert.equal(r.status, 503);
       assert.equal(r.headers.get('retry-after'), '30');
-      assert.equal((await dead.status()).umbradb.connect, 'umbradb-unreachable');
+      // The package asks a few times before it calls UmbraDB unreachable.
+      assert.equal((await dead.connectState('umbradb-unreachable')).umbradb.connect, 'umbradb-unreachable');
       assert.deepEqual(dead.connectionsOutside(), []);
     } finally {
       await dead.stop();

@@ -1,7 +1,5 @@
 node_modules/
 dist/
-# The vendored package's build is part of the copy: the relay runs it.
-!vendor/wallet-sdk-umbradb-sync/dist/
 .data/
 *.log
 *.env

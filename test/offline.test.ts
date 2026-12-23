@@ -175,11 +175,7 @@ describe('the start against UmbraDB', () => {
     const env = { nodeUrl: 'ws://127.0.0.1:1', umbradbUrl: 'http://127.0.0.1:2', relayProofServer: 'http://127.0.0.1:1' } as TestEnv;
     const relay = await startRelay({ env, seed: BASE.RELAY_MNEMONIC, waitSynced: false });
     try {
-      let status: Record<string, any> = {};
-      for (let i = 0; i < 50 && status.umbradb?.connect !== 'umbradb-unreachable'; i++) {
-        await new Promise((r) => setTimeout(r, 100));
-        status = await relay.status();
-      }
+      const status = await relay.connectState('umbradb-unreachable');
       assert.equal(status.synced, false);
       assert.equal(status.umbradb.connect, 'umbradb-unreachable');
       const res = await fetch(`${relay.url}/balance`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tx: '00' }) });
@@ -194,22 +190,33 @@ describe('the start against UmbraDB', () => {
   });
 
   /**
-   * A fake UmbraDB and node on one port: a head at `protocolVersion`, a Dust manifest of genesis 11…, the node's
-   * genesis 22… unless `nodeGenesis` says otherwise, and the routes `served` names.
+   * A fake UmbraDB and node on one port, answering what a local network's UmbraDB answered at block 0
+   * (fixtures/umbradb-start.json): the head at `protocolVersion`, the node's genesis the same unless `nodeGenesis` says
+   * otherwise, and the routes `served` names.
    */
+  const recorded = JSON.parse(readFileSync(new URL('./fixtures/umbradb-start.json', import.meta.url), 'utf8')) as {
+    genesis: string;
+    block: { block: Record<string, unknown> };
+    parameters: Record<string, unknown>;
+    manifest: Record<string, unknown>;
+  };
   async function startAgainst(o: { protocolVersion?: number; nodeGenesis?: string; served?: ('unshielded' | 'identifiers')[] }) {
     const served = new Set(o.served ?? ['unshielded', 'identifiers']);
+    const protocolVersion = o.protocolVersion ?? 2001300;
+    const asked: string[] = [];
     const { server, port } = await fakeServer((method, path) => {
-      if (method === 'POST') return { status: 200, body: { jsonrpc: '2.0', id: 1, result: `0x${o.nodeGenesis ?? '22'.repeat(32)}` } };
+      if (method === 'POST') return { status: 200, body: { jsonrpc: '2.0', id: 1, result: `0x${o.nodeGenesis ?? recorded.genesis}` } };
+      asked.push(path);
       if (path === '/chain/head')
-        return { status: 200, body: { height: '10', hash: 'aa'.repeat(32), blockTime: new Date().toISOString(), protocolVersion: o.protocolVersion ?? 2001300 } };
+        return { status: 200, body: { height: '0', hash: `0x${recorded.genesis}`, blockTime: new Date().toISOString(), protocolVersion } };
+      if (path === '/chain/block') return { status: 200, body: recorded.block };
+      if (path === '/chain/parameters') return { status: 200, body: recorded.parameters };
       // Before ledger 9, every route of mod-dust answers 503.
       if (path === '/dust/manifest')
-        return (o.protocolVersion ?? 2001300) < 2000000
+        return protocolVersion < 2000000
           ? { status: 503, body: { error: { code: 'not-ready', message: 'no Dust era yet' } } }
-          : { status: 200, body: { genesis: '11'.repeat(32), eraFirstHeight: 1, parameters: { dustGracePeriodSeconds: '10800' } } };
-      if (path === '/unshielded/outputs' && served.has('unshielded'))
-        return { status: 400, body: { error: { code: 'invalid-request', message: 'input/address: expected string' } } };
+          : { status: 200, body: recorded.manifest };
+      if (path === '/unshielded/changes' && served.has('unshielded')) return { status: 200, body: { height: '0', hash: `0x${recorded.genesis}`, outputs: [], nextCursor: null } };
       if (path === '/chain/transaction')
         return served.has('identifiers')
           ? { status: 200, body: { transactions: [] } }
@@ -227,14 +234,14 @@ describe('the start against UmbraDB', () => {
       // It asked the fake UmbraDB and node, and nothing else.
       assert.deepEqual(connections.filter((c) => !(c.host === '127.0.0.1' && c.port === port)), []);
       assert.ok(connections.length > 0);
-      return { code, raw, refused };
+      return { code, raw, refused, asked };
     } finally {
       server.close();
     }
   }
 
   it('exits with code 2 when UmbraDB and the node name two chains', async () => {
-    const { code, raw, refused } = await startAgainst({});
+    const { code, raw, refused } = await startAgainst({ nodeGenesis: '22'.repeat(32) });
     assert.equal(code, 2);
     assert.equal(refused?.code, 'wrong-chain');
     assert.ok(raw.some((l) => /listening/.test(l)), 'the server listened first');
@@ -248,9 +255,11 @@ describe('the start against UmbraDB', () => {
 
   for (const missing of ['unshielded', 'identifiers'] as const) {
     it(`exits with code 2 when UmbraDB does not serve ${missing === 'unshielded' ? 'mod-unshielded' : 'core-tx-identifiers'}`, async () => {
-      const { code, refused } = await startAgainst({ nodeGenesis: '11'.repeat(32), served: missing === 'unshielded' ? ['identifiers'] : ['unshielded'] });
+      const { code, refused, asked } = await startAgainst({ served: missing === 'unshielded' ? ['identifiers'] : ['unshielded'] });
       assert.equal(code, 2);
       assert.equal(refused?.code, 'module-not-served');
+      assert.match(refused.error, missing === 'unshielded' ? /unshielded/ : /identifier|core-tx-identifiers/, 'the refusal names the route');
+      assert.deepEqual(asked.filter((path) => path.startsWith('/shielded')), [], 'nothing shielded is asked');
     });
   }
 });

@@ -13,8 +13,7 @@
     "pretest": "node scripts/apply-patches.mjs",
     "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 test/*.test.ts",
     "pretypecheck": "node scripts/apply-patches.mjs",
-    "typecheck": "tsc -p tsconfig.json",
-    "build:vendor": "tsc -p vendor/wallet-sdk-umbradb-sync/tsconfig.build.json"
+    "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "@midnightntwrk/ledger-v9": "1.0.2",
@@ -23,7 +22,7 @@
     "@midnightntwrk/wallet-sdk-dust-wallet": "5.1.0",
     "@midnightntwrk/wallet-sdk-facade": "5.0.1",
     "@midnightntwrk/wallet-sdk-hd": "4.0.0",
-    "@midnightntwrk/wallet-sdk-umbradb-sync": "file:vendor/wallet-sdk-umbradb-sync",
+    "@midnightntwrk/wallet-sdk-umbradb-sync": "https://github.com/midnight-experiments/umbra-midnight-wallet-poc/releases/download/umbradb-sync-0.0.1/midnightntwrk-wallet-sdk-umbradb-sync-0.0.1.tgz",
     "@midnightntwrk/wallet-sdk-unshielded-wallet": "4.0.1",
     "@scure/bip39": "2.2.0",
     "rxjs": "7.8.2"
