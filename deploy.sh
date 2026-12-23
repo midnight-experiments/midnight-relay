@@ -11,19 +11,19 @@
 # The host (DEPLOY_HOST, default umbradb: the one `ssh umbradb` reaches) runs the relay as the systemd unit
 # midnight-relay, user midnight-relay, on 127.0.0.1 behind nginx (https://relay.umbradb.com). This script only replaces
 # the code. It never touches the settings (/etc/midnight-relay/relay.env), the secrets (/etc/midnight-relay/secrets.env),
-# the wallet state (/mnt/data/midnight-relay/state), the unit or nginx: change those on the host, then
-# `sudo systemctl restart midnight-relay`.
+# the unit or nginx: change those on the host, then `sudo systemctl restart midnight-relay`. A rollback leaves them as they
+# are too: when the version before needs other settings, put its settings file back first.
 #
 # A deploy builds the new tree next to the running one (app.next, with `npm ci --omit=dev` only when package-lock.json
 # changed), waits up to a minute for the relay's pending transactions to settle, then stops the relay, swaps the trees
-# (the old one becomes app.prev) and starts it. The relay saves its wallet state when it stops, so the restart resumes
-# from there; requests in flight at that moment fail, and DUST booked by a balanced but unsubmitted transaction is
-# released by the wallet's sync or its TTL.
+# (the old one becomes app.prev) and starts it. The relay saves nothing: every start syncs its wallet again from UmbraDB.
+# Requests in flight at that moment fail, and DUST booked by a balanced but unsubmitted transaction is free again after
+# the restart.
 set -euo pipefail
 
 HOST=${DEPLOY_HOST:-umbradb}
 STAGE=/mnt/data/midnight-relay-stage   # the login's copy, kept between deploys so rsync sends only changes
-BASE=/mnt/data/midnight-relay          # app, app.prev, app.next, state
+BASE=/mnt/data/midnight-relay          # app, app.prev, app.next
 UNIT=midnight-relay
 SERVICE_USER=midnight-relay
 ENV_FILE=/etc/midnight-relay/relay.env
@@ -48,7 +48,7 @@ print("synced=%s network=%s dust=%s coins=%s pendingTransactions=%s" % (
     d["synced"], d["networkId"], d["balances"]["dust"], d["coins"], d["pendingTransactions"]))' || echo "not answering"
 }
 
-# Waits until the relay answers /status synced (up to 10 minutes; a restart from saved state takes seconds to minutes).
+# Waits until the relay answers /status synced (up to 10 minutes; a first sync takes seconds on Preprod).
 host_wait_synced() {
   local i
   for ((i = 0; i < 120; i++)); do

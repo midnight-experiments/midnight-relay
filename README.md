@@ -10,6 +10,10 @@ clients are on the same line: midnight-js 5.0.1, compact-runtime 0.21.0 and cont
 (the counter fixture in `test/fixtures/`). Proof server 9.0.2 proves both the relay's DUST spends and the clients'
 circuits. The relay does not depend on any contract: it balances whatever proved transaction it is given.
 
+It reads the chain from [UmbraDB](https://github.com/midnightntwrk/umbradb), never from the midnight-indexer: its DUST
+by UmbraDB's private sync, its NIGHT from UmbraDB's unshielded module, and the blocks and transaction results from its
+chain module. It syncs no shielded coins. See [UmbraDB](#umbradb).
+
 ## Routes
 
 All bodies are JSON. A transaction is hex-encoded bytes.
@@ -19,17 +23,17 @@ All bodies are JSON. A transaction is hex-encoded bytes.
 | `POST /balance` | `{ "tx": <proved, unbound transaction>, "ttl"?: <ISO time> }` | `{ "tx": <finalized transaction>, "txHash", "identifiers", "estimatedFeeSpecks", "declaredFeeSpecks", "feeMultiplier", "ttl" }` |
 | `POST /submit` | `{ "tx": <finalized transaction> }` | `{ "txId", "txHash", "declaredFeeSpecks", "feeRetries" }`, and for a transaction this relay balanced also `"identifiers", "ttl", "estimatedFeeSpecks", "feeMultiplier"`; after refusals for the fee also `"feeAttempts"` |
 | `POST /relay` | as `/balance` | as `/submit`, plus `"balanceMs", "totalMs"` |
-| `GET /status` | none | Sync state and each wallet's sync position (`progress`), addresses, NIGHT, DUST and shielded balances, coin counts, relay counters (with the fee retries), the fee policy (`feePolicy`) and indexer request counts. It never returns keys. |
+| `GET /status` | none | Sync state and each wallet part's position (`progress`), addresses, NIGHT and DUST balances, coin counts, relay counters (with the fee retries), the fee policy (`feePolicy`), and UmbraDB's head, connection, Dust passes and request counts (`umbradb`). It never returns keys or URLs. |
 
 - `/balance`, `/submit` and `/relay` take one transaction at a time, in arrival order. `/submit` and `/relay` answer
   after the node includes the transaction, which takes 15 to 20 seconds on a 6-second-block network.
 - Fees: see [Fees](#fees). The `txId` and `txHash` of a `/submit` or `/relay` answer are those of the transaction the
   node accepted, which differs from the one posted when the relay balanced it again after a refusal for the fee.
-- After the relay submits a transaction, the next balancing waits until the indexer has a later block and the
-  wallet's DUST roots equal that block's (at most 20 seconds). The wallet SDK proves a DUST spend with the wallet's
-  current DUST trees but dates it with the indexer's latest block. Balanced while the relay's own previous
-  transaction is the newest block, a spend can be refused by the node as an invalid DUST spend proof (custom
-  error 170). The TTL counts from after this wait.
+- Each DUST spend is dated at the block of the last Dust pass the wallet applied, and no pass is applied while a spend
+  is being built, so the spend's roots and its date always match (a mismatch is refused by the node as an invalid
+  DUST spend, custom error 170). When that block is too old for the spend's TTL (its time plus the DUST grace period
+  is before the TTL), or the wallet lacks DUST while UmbraDB holds a newer block, the relay runs one Dust pass first
+  (2 to 4 seconds on Preprod; `dustPassMs` in the `balanced` log line). The TTL counts from after this wait.
 - The DUST spend expires at `ttl`. The relay uses the caller's `ttl` if it is 15 seconds to `RELAY_TX_TTL_MS` ahead.
   Otherwise it uses `RELAY_TX_TTL_MS`. A balanced transaction must be submitted before then. If the transaction is not
   submitted through the relay, the relay releases its DUST 30 seconds after the TTL. When the node refuses a
@@ -62,12 +66,10 @@ Environment variables:
 | `RELAY_MNEMONIC_FILE` | — | A file that holds the mnemonic, used instead of `RELAY_MNEMONIC` |
 | `RELAY_SECRETS_ENV_FILE` | — | An env file (`KEY=VALUE` lines) to read secrets from, so the file is never copied |
 | `RELAY_MNEMONIC_VAR` | — | The name of the mnemonic in `RELAY_SECRETS_ENV_FILE` |
-| `RELAY_INDEXER_HTTP`, `RELAY_INDEXER_WS` | — | Indexer GraphQL URLs, without a key (required) |
-| `RELAY_BLOCKFROST_PROJECT_ID` | none | The relay's own Blockfrost project id, from the environment or else from `RELAY_SECRETS_ENV_FILE` under the same name. The relay adds it to both indexer URLs as `?project_id=<id>`, and refuses an indexer URL that already carries a `project_id`. A local indexer needs none. |
-| `RELAY_NODE` | — | Node WebSocket URL (required) |
+| `RELAY_UMBRADB_URL` | — | The UmbraDB API's base URL, `http` or `https`, with no credentials, query or fragment (required). Its topics socket is the same URL with `ws` or `wss`. |
+| `RELAY_NODE` | — | Node WebSocket URL (required). Its JSON-RPC over HTTP is the same URL with `http` or `https`. |
 | `RELAY_PROOF_SERVER` | — | The relay's own proof server, which proves only the DUST spend (required) |
 | `RELAY_NETWORK_ID` | — | `undeployed`, `preprod`, … (required) |
-| `RELAY_STATE_DIR` | — | Where the synced wallet state is saved (required) |
 | `RELAY_HOST` | `127.0.0.1` | `127.0.0.1`, `localhost` or `::1`. The relay does not start on any other address. |
 | `RELAY_PORT` | `0` (any free port) | The port. The relay logs the port it listens on. |
 | `RELAY_TOKEN`, `RELAY_TOKEN_FILE` | none | A bearer token, at least 16 characters. When a token is set, every route requires it. |
@@ -78,26 +80,34 @@ Environment variables:
 | `RELAY_FEE_MULTIPLIER` | `1.8` | `m` of the first balance: the fee declared is `max(floor, m × estimate)`. Above 0 and at most the cap, up to 3 decimals. A value below 1 makes the first submission short of the fee, which tests use to exercise the fallback; see [Fees](#fees) for what it can balance. |
 | `RELAY_FEE_MULTIPLIER_CAP` | `10` | The largest `m` a fallback reaches; above 0 and at most 10 |
 | `RELAY_MAX_BODY_BYTES` | `8388608` | The largest request body |
-| `RELAY_SAVE_INTERVAL_MS` | `60000` | How often the wallet state is saved |
 
-The relay checks every setting at start and exits with code 2, naming the setting, when it refuses one.
+The relay checks every setting at start and exits with code 2, naming the setting, when it refuses one. It also exits
+with code 2 when one of `RELAY_INDEXER_HTTP`, `RELAY_INDEXER_WS`, `RELAY_BLOCKFROST_PROJECT_ID`, `RELAY_STATE_DIR` or
+`RELAY_SAVE_INTERVAL_MS` is set, in the environment or in `RELAY_SECRETS_ENV_FILE`: it reads none of them.
 
-Until the wallet is synced, the relay logs each wallet's sync position once a minute (`sync progress`). A first sync
-on a public network streams every shielded and DUST ledger event from the network's start, which can take hours. The
-relay writes its state file once the wallet is synced, then every `RELAY_SAVE_INTERVAL_MS` and when it stops, so a
-relay stopped during its first sync starts that sync again. The wallet SDK retries a failed indexer subscription, but
-it does not notice a connection that stops answering until TCP gives up (15 minutes or more with Linux's defaults). On
-a host whose IPv6 addresses change while the relay runs, start Node with `--dns-result-order=ipv4first`.
+The relay listens at once and syncs in the background; until it is synced, the wallet routes answer 503 and the relay
+logs each part's position once a minute (`sync progress`). It keeps no wallet state on disk: every start syncs from
+nothing, which takes about 4 seconds on Preprod (one Dust pass and the wallet's NIGHT). While UmbraDB or the node
+cannot be reached, or UmbraDB answers what the relay cannot read, the relay tries again every 30 seconds
+(`umbradb.connect` in `/status` names the failure). It exits with code 2 when UmbraDB does not serve a module the
+relay needs, when UmbraDB and the node name two different chains, or when the chain is below ledger 9. Once synced, it
+follows UmbraDB's topics socket and runs a Dust pass on a new generation, before a spend that needs one, and about
+every 1 h 45 min, before its DUST is too old to pay with (3 hours, the DUST grace period); each pass sends about 8 MB
+of private queries on Preprod. If the chain moves to another protocol version, or UmbraDB to another chain, the relay
+exits with code 1: the service that runs it has to start it again, and it syncs anew. On a host whose IPv6 addresses
+change while the relay runs, start Node with `--dns-result-order=ipv4first`.
 
-The logs are JSON lines on stdout. They never contain the mnemonic, a key, the token, the project id or an indexer
-URL. An endpoint is logged by its scheme, host and port only. `/status` counts the indexer requests (HTTP requests,
-WebSocket connections and messages), whatever the URLs' query. `RELAY_STATE_DIR/wallet-state.json` (mode 600) holds the three wallets'
-synced state and no key material. On restart, the relay resumes from that file.
+The logs are JSON lines on stdout. They never contain the mnemonic, a key, the token or the UmbraDB URL. The node and
+proof server are logged by their scheme, host and port only. UmbraDB's own events (Dust passes, private calls) are
+lines with `component: "umbradb"`; they carry heights, times and byte counts, never a key, a tree position, a
+nullifier or a coin nonce. `/status` counts UmbraDB's requests by area (`chain`, `dust`, `unshielded`), the private
+calls apart, with bytes up and down, the topics socket's frames, and any connection the relay refused
+(`refusedElsewhere`, see [UmbraDB](#umbradb)).
 
 ## Fees
 
 A DUST spend pays all the fee it declares. The relay declares `max(floor, m × estimate)`, where `estimate` is the
-wallet SDK's fee for the transaction with the relay's DUST spend, at the price of the indexer's latest block, with no
+wallet SDK's fee for the transaction with the relay's DUST spend, at the price of the block the spend is dated at, with no
 margin, and `m` starts at `RELAY_FEE_MULTIPLIER`. With the defaults: 20 DUST, or 1.8 times the estimate when that is
 more. The wallet SDK prices the transaction with its proofs erased, so a transaction whose proofs are a large part of
 its size gets less than `m` times its real fee.
@@ -123,11 +133,12 @@ overhead is negative, and the wallet SDK also adds it to the fee of the user's p
 part pays less than the difference cannot be balanced, and `/balance` or `/relay` answers 422. A counter deploy can be
 balanced at 0.5; a counter call cannot.
 
-The log shows each step: `balanced` (`estimatedFeeSpecks`, `declaredFeeSpecks`, `feeMultiplier`), `refused for its
-fee` (the multiplier, the declared fee, the node's answer, the retries left), `balanced again for the fee`, and
-`submitted` (`feeRetries`). `/status` counts `feeRefusals` (submissions refused for their fee), `feeRetries`
-(transactions balanced again and submitted) and `acceptedAfterFeeRetry`, and reports the policy (`feePolicy`: `floorDust`,
-`multiplier`, `multiplierCap`, `steps`).
+The log shows each step: `balanced` (`estimatedFeeSpecks`, `declaredFeeSpecks`, `feeMultiplier`, and `stepsMs`, the
+time of each part of the balance: `dust` for the estimates and any wait for DUST, `balance`, `sign`, `finalize` for
+the proof and binding), `refused for its fee` (the multiplier, the declared fee, the node's answer, the retries left),
+`balanced again for the fee`, and `submitted` (`feeRetries`). `/status` counts `feeRefusals` (submissions refused for
+their fee), `feeRetries` (transactions balanced again and submitted) and `acceptedAfterFeeRetry`, and reports the
+policy (`feePolicy`: `floorDust`, `multiplier`, `multiplierCap`, `steps`).
 
 ## Run
 
@@ -135,40 +146,67 @@ Node 24 or later runs the TypeScript sources directly.
 
 ```sh
 npm ci
-RELAY_MNEMONIC_FILE=… RELAY_NETWORK_ID=… RELAY_NODE=… RELAY_INDEXER_HTTP=… RELAY_INDEXER_WS=… \
-RELAY_PROOF_SERVER=… RELAY_STATE_DIR=… RELAY_PORT=… RELAY_CORS_ORIGINS=… npm start
+RELAY_MNEMONIC_FILE=… RELAY_NETWORK_ID=… RELAY_NODE=… RELAY_UMBRADB_URL=… \
+RELAY_PROOF_SERVER=… RELAY_PORT=… RELAY_CORS_ORIGINS=… npm start
 ```
+
+## UmbraDB
+
+The relay connects only to UmbraDB, the node and its proof server: `src/egress.ts` refuses any other host before a
+connection is made, the midnight-indexer included, and logs it once (`egress refused`); no request follows a redirect.
+At start the relay checks that the UmbraDB it reads serves, on the relay's network:
+
+- `mod-chain` with `core-tx-identifiers`: the head, blocks, ledger parameters, and a transaction by identifier;
+- `mod-unshielded`: the wallet's NIGHT;
+- `mod-dust` with its four file modules (`mod-dust-spends`, `mod-dust-first-coins`, `mod-dust-paths`,
+  `mod-dust-generation-paths`): the wallet's DUST, by private sync.
+
+`mod-shielded` is not needed. The wallet's DUST and NIGHT are read through one package on top of the official wallet
+SDK, `@midnightntwrk/wallet-sdk-umbradb-sync`. It is not on npm yet: `package.json` names its file in a release of
+[umbra-midnight-wallet-poc](https://github.com/midnight-experiments/umbra-midnight-wallet-poc), where its source is, and
+`package-lock.json` pins that file by its hash.
 
 ## Tests
 
-`npm test` runs every `test/*.test.ts`, one file at a time, because the localnet suites share the genesis wallet.
+`npm test` applies the two midnight-js patches of `patches/` (they make a finalized-transaction record's `tx` optional,
+for the UmbraDB provider; `scripts/apply-patches.mjs`, also before `npm run typecheck`), then runs every
+`test/*.test.ts`, one file at a time, because the localnet suites share the genesis wallet.
 
-- `test/offline.test.ts` needs no network. It covers loopback-only binding, the mnemonic forms, the env file,
-  redaction, origins, the fee policy and its settings, which refusals are for the fee, the fallback's steps, and the
-  node's refusal in a 502 answer.
-- The other suites need the localnet in `test/localnet/` (see its README) with its two proof servers, the relay's and
-  the user's. Give them the ports through `AA00083_RUN_ENV=<path to run.env>`. Inside a container on the compose
-  network, use `TEST_NODE_URL`, `TEST_INDEXER_HTTP`, `TEST_INDEXER_WS`, `TEST_RELAY_PROOF_SERVER` and
-  `TEST_USER_PROOF_SERVER`. Either way, `TEST_FIXTURES_DIR` must name the compiled counter; `TEST_WORK_DIR`
-  (default: a `midnight-relay-tests` directory in the system's temporary directory) holds relay state and logs.
-  Without a localnet, these suites are skipped.
-  - `relay.test.ts`: the four relay scenarios (accepted, refused bytes, two at once, the token), `/status`, CORS,
-    the state on disk, an unsynced wallet, the node's refusal in a 502 answer, and the logs. It deploys and calls a
-    counter (`test/fixtures/counter.compact`, compiled with Compact 0.36.1 into `TEST_FIXTURES_DIR`).
-  - `fee-policy.test.ts`: the fee declared with the default policy, read from the DUST spend; the fallback (a relay
-    started with floor 0 and `m` 0.5: the first submissions are refused for their fee, a later step is accepted, and a
-    midnight-js call through the client's providers gets the accepted transaction's id and result); a refusal for
-    another reason answered at once.
+- Without a network: `test/offline.test.ts` covers loopback-only binding, the mnemonic forms, the env file, the
+  settings the relay refuses, the UmbraDB URL, a start against an unreachable UmbraDB and against one on another chain,
+  redaction, origins, the fee policy and its settings, which refusals are for the fee, the fallback's steps, the node's
+  refusal in a 502 answer, and that no indexer package is listed or imported. `test/egress.test.ts` covers the
+  connection guard. The sync package's own tests cover the dates of its fees.
+- The other suites need the localnet in `test/localnet/` (see its README): a node, UmbraDB with its PostgreSQL, and
+  the two proof servers, the relay's and the user's. Give them the ports through `AA00083_RUN_ENV=<path to run.env>`.
+  Inside a container on the compose network, use `TEST_NODE_URL`, `TEST_UMBRADB_URL`, `TEST_RELAY_PROOF_SERVER` and
+  `TEST_USER_PROOF_SERVER`. Either way, `TEST_FIXTURES_DIR` must name the compiled counter
+  (`test/fixtures/counter.compact`, compiled with Compact 0.36.1); `TEST_WORK_DIR` (default: a `midnight-relay-tests`
+  directory in the system's temporary directory) holds the logs. Without a localnet, these suites are skipped.
+  Every relay these suites start writes a log of its connection attempts (`test/helpers/connection-log.ts`), and each
+  suite checks that none went anywhere but UmbraDB, the node and the relay's proof server.
+  - `relay.test.ts`: the four relay scenarios (accepted, refused bytes, two at once, the token), `/status`, CORS, a
+    restart, an unreachable UmbraDB, the node's refusal in a 502 answer, and the logs. It deploys and calls the counter.
+  - `fee-policy.test.ts`: the fee declared with the default policy, read from the DUST spend in the node's block; the
+    fallback (a relay started with floor 0 and `m` 0.5: the first submissions are refused for their fee, a later step
+    is accepted, and a midnight-js call through the UmbraDB provider gets the accepted transaction's id and hash); a
+    refusal for another reason answered at once.
+  - `back-to-back.test.ts`: twenty transactions through `/relay`, each posted as soon as the one before is answered;
+    none may be refused.
+  - `umbradb-faults.test.ts`: a Dust read that fails while a fee is built is answered 503, and the relay stops with code 1
+    when the chain moves to another protocol version.
   - `proof-server-browser.test.ts`: a page at `http://localhost:<port>` in headless Chromium sends midnight-js's
     proof requests to the user's proof server. It needs `TEST_CHROMIUM` or Playwright's cached headless shell. In a
     container, also set `TEST_CHROMIUM_NO_SANDBOX=1`.
+- The tests read the chain through UmbraDB, never the midnight-indexer: a transaction's outcome and block from
+  `GET /chain/transaction`, its bytes from the node's block (`test/helpers/umbradb.ts`), and contract states through
+  the UmbraDB provider for midnight-js. `test/vendor/umbradb-provider/` holds a copy of that provider; its `SOURCE`
+  names where it was copied from.
 
 `test/preprod/contract-calls.ts` is not part of `npm test`, because it spends Preprod DUST (two transactions). Against
-a running, synced relay, it deploys the counter fixture and calls `increment`. It records each transaction's indexer
-result and block, and each refusal with the relay's answer.
-
-The script header lists its settings. The indexer key is the client side's own setting (`TEST_INDEXER_PROJECT_ID`).
-The script cuts the key from its output (`test/helpers/keyed-indexer.ts`). Blockfrost serves GraphQL subscriptions at
-`<base URL>/ws`.
+a running, synced relay, it deploys the counter fixture, waits for the relay to be restarted, and calls `increment`.
+It records each transaction's outcome, block and block time from UmbraDB, the fee its DUST spend declares and the
+ledger's fee for its bytes, each relay call's time, and each refusal with the relay's answer. The script header lists
+its settings.
 
 Tests of a particular project's contracts through a relay belong to that project, which runs them against a relay URL.

@@ -11,8 +11,9 @@ import { after, before, describe, it } from 'node:test';
 
 import { findChromium, launchBrowser, proofBridge, type Browser } from './helpers/browser.ts';
 import { GENESIS_SEED, localnet } from './helpers/env.ts';
-import { dust, waitForTx } from './helpers/indexer.ts';
+import { erasedFee } from './helpers/fees.ts';
 import { startRelay, workDir, type RelayProcess } from './helpers/relay-process.ts';
+import { dust, includedTx } from './helpers/umbradb.ts';
 
 const env = localnet();
 const chromium = findChromium();
@@ -59,7 +60,6 @@ describe("the user's proof server answers a browser page's cross-origin requests
     run = workDir(env!.workDir, `browser-${new Date().toISOString().replace(/[:.]/g, '')}`);
     relay = await startRelay({
       env: env!,
-      stateDir: path.join(env!.workDir, 'browser-relay-state'),
       seed: GENESIS_SEED,
       extraEnv: { RELAY_TOKEN: TOKEN },
       logFile: path.join(run, 'relay.log'),
@@ -100,8 +100,8 @@ describe("the user's proof server answers a browser page's cross-origin requests
       });
       const j = (await r.json()) as Record<string, any>;
       assert.equal(r.status, 200, JSON.stringify(j));
-      const t = await waitForTx(env!.indexerHttp, { identifier: j.txId });
-      assert.equal(t.status, 'SUCCESS');
+      const t = await includedTx(env!, j.txId);
+      assert.equal(t.outcome, 'success');
       assert.equal(await client.counterValue(env!, counter), before + 1n);
       results.proofServer = {
         url: env!.userProofServer,
@@ -113,7 +113,8 @@ describe("the user's proof server answers a browser page's cross-origin requests
           .map((e) => ({ type: e.type, url: e.response.url, status: `${e.response.status} ${e.response.statusText}`.trim() })),
         proveMs: inc.proveMs,
         txId: j.txId,
-        feeDust: dust(t.feeSpecks),
+        feeDust: dust(erasedFee(t.raw, t.parametersBefore)),
+        declaredFeeDust: dust(BigInt(j.declaredFeeSpecks)),
       };
     } finally {
       await bridge.close();

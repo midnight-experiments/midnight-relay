@@ -1,7 +1,6 @@
-// The relay's settings, read once from the environment. The secrets (mnemonic, token, Blockfrost project id) can come
-// from the environment, from a file of their own, or from an existing env file (KEY=VALUE lines), so that the secret
-// is never copied. Every secret is registered for log redaction
-// before anything is logged; the mnemonic itself never reaches the logger.
+// The relay's settings, read once from the environment. The secrets (mnemonic, token) can come from the environment,
+// from a file of their own, or from an existing env file (KEY=VALUE lines), so that the secret is never copied. Every
+// secret is registered for log redaction before anything is logged; the mnemonic itself never reaches the logger.
 
 import { readFileSync } from 'node:fs';
 import { mnemonicToSeedSync, validateMnemonic } from '@scure/bip39';
@@ -18,17 +17,17 @@ export interface RelayConfig {
   networkId: string;
   /** The node's WebSocket URL (the facade submits through it). */
   nodeWsUrl: string;
-  indexerHttpUrl: string;
-  indexerWsUrl: string;
+  /** The node's JSON-RPC over HTTP(S), from `RELAY_NODE`: the sync package reads the genesis and finalized head. */
+  nodeRpcUrl: string;
+  /** UmbraDB's API base: the wallet syncs and follows from it. */
+  umbradbUrl: string;
   /** The relay's own proof server: proves the DUST spend the relay adds, never a user's circuit. */
   proofServerUrl: string;
-  stateDir: string;
   txTtlMs: number;
   dustWaitMs: number;
   /** The fee every DUST spend declares: `RELAY_FEE_FLOOR_DUST`, `RELAY_FEE_MULTIPLIER`, `RELAY_FEE_MULTIPLIER_CAP`. */
   feePolicy: FeePolicy;
   maxBodyBytes: number;
-  saveIntervalMs: number;
   /** The wallet's master seed: 32 or 64 bytes. */
   seed: Uint8Array;
 }
@@ -125,15 +124,34 @@ function wsUrl(name: string, value: string): string {
   return u.toString();
 }
 
-function withProjectId(name: string, url: string, projectId: string | undefined): string {
+/** UmbraDB's API base: http(s), no credentials, query or fragment. The trailing `/` is dropped. */
+function umbradbUrl(value: string): string {
+  const url = httpUrl('RELAY_UMBRADB_URL', value);
   const u = new URL(url);
-  if (u.searchParams.has('project_id')) {
-    throw new ConfigError(`${name} must not carry a project_id: the relay reads its key from RELAY_BLOCKFROST_PROJECT_ID`);
+  if (u.username !== '' || u.password !== '' || u.search !== '' || u.hash !== '') {
+    throw new ConfigError('RELAY_UMBRADB_URL must carry no credentials, query or fragment');
   }
-  if (projectId === undefined) return url;
-  u.searchParams.set('project_id', projectId);
+  return url.replace(/\/+$/, '');
+}
+
+/** The node's JSON-RPC over HTTP(S): `RELAY_NODE` with `ws` as `http` and `wss` as `https`. */
+export function nodeRpcUrlOf(nodeWsUrl: string): string {
+  const u = new URL(nodeWsUrl);
+  u.protocol = u.protocol === 'wss:' ? 'https:' : 'http:';
   return u.toString();
 }
+
+/**
+ * Settings this relay does not read: it syncs from UmbraDB and keeps no wallet state. One set in the environment or in
+ * the env file stops the start, so a stale setting is never taken for one in use.
+ */
+export const REMOVED_SETTINGS = [
+  'RELAY_INDEXER_HTTP',
+  'RELAY_INDEXER_WS',
+  'RELAY_BLOCKFROST_PROJECT_ID',
+  'RELAY_STATE_DIR',
+  'RELAY_SAVE_INTERVAL_MS',
+] as const;
 
 /**
  * One entry of RELAY_CORS_ORIGINS: an origin exactly as a browser sends it (scheme, host and optional port, nothing
@@ -238,14 +256,13 @@ export function loadConfig(env: Env = process.env): RelayConfig {
     return v;
   };
 
-  // The relay's own Blockfrost project id (one setting per component, never another's), from the
-  // environment or else from the env file under the same name. Optional: a localnet indexer needs none.
-  const projectId = env.RELAY_BLOCKFROST_PROJECT_ID?.trim() || envFile?.get('RELAY_BLOCKFROST_PROJECT_ID')?.trim() || undefined;
-  if (projectId !== undefined) {
-    if (!/^[A-Za-z0-9_-]{8,}$/.test(projectId)) {
-      throw new ConfigError('RELAY_BLOCKFROST_PROJECT_ID must be at least 8 letters, digits, "-" or "_"');
+  for (const name of REMOVED_SETTINGS) {
+    const where = env[name] !== undefined ? 'the environment' : envFile?.has(name) ? 'the env file' : undefined;
+    if (where !== undefined) {
+      throw new ConfigError(
+        `${name} is set in ${where}, but this relay does not read it: it syncs from UmbraDB (RELAY_UMBRADB_URL) and keeps no wallet state; remove it`,
+      );
     }
-    registerSecret(projectId);
   }
 
   // Token.
@@ -260,11 +277,11 @@ export function loadConfig(env: Env = process.env): RelayConfig {
   if (token !== undefined && token.length < 16) throw new ConfigError('the relay token must be at least 16 characters');
   registerSecret(token);
 
-  // Indexer: the URLs carry no key; the project id is added as Blockfrost (and midnight-js) expect, ?project_id=<id>.
-  const indexerHttp = withProjectId('RELAY_INDEXER_HTTP', httpUrl('RELAY_INDEXER_HTTP', required(env, 'RELAY_INDEXER_HTTP')), projectId);
-  const indexerWs = withProjectId('RELAY_INDEXER_WS', wsUrl('RELAY_INDEXER_WS', required(env, 'RELAY_INDEXER_WS')), projectId);
-  registerSecret(indexerHttp);
-  registerSecret(indexerWs);
+  // UmbraDB: its URL, and the topics socket's (the same with ws), never appear in a log.
+  const umbradb = umbradbUrl(required(env, 'RELAY_UMBRADB_URL'));
+  registerSecret(umbradb);
+  registerSecret(umbradb.replace(/^http/, 'ws'));
+  const nodeWs = wsUrl('RELAY_NODE', required(env, 'RELAY_NODE'));
 
   // Mnemonic.
   let secret = env.RELAY_MNEMONIC;
@@ -287,16 +304,14 @@ export function loadConfig(env: Env = process.env): RelayConfig {
     token,
     corsOrigins,
     networkId: required(env, 'RELAY_NETWORK_ID'),
-    nodeWsUrl: wsUrl('RELAY_NODE', required(env, 'RELAY_NODE')),
-    indexerHttpUrl: indexerHttp,
-    indexerWsUrl: indexerWs,
+    nodeWsUrl: nodeWs,
+    nodeRpcUrl: nodeRpcUrlOf(nodeWs),
+    umbradbUrl: umbradb,
     proofServerUrl: httpUrl('RELAY_PROOF_SERVER', required(env, 'RELAY_PROOF_SERVER')),
-    stateDir: required(env, 'RELAY_STATE_DIR'),
     txTtlMs: intSetting(env, 'RELAY_TX_TTL_MS', 60_000, 15_000, 3_600_000),
     dustWaitMs: intSetting(env, 'RELAY_DUST_WAIT_MS', 30_000, 0, 600_000),
     feePolicy: feePolicySettings(env),
     maxBodyBytes: intSetting(env, 'RELAY_MAX_BODY_BYTES', 8 * 1024 * 1024, 1024, 64 * 1024 * 1024),
-    saveIntervalMs: intSetting(env, 'RELAY_SAVE_INTERVAL_MS', 60_000, 1_000, 3_600_000),
     seed,
   };
 }

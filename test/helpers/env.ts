@@ -8,13 +8,13 @@ import path from 'node:path';
 
 export interface TestEnv {
   nodeUrl: string;
-  indexerHttp: string;
-  indexerWs: string;
+  /** UmbraDB's API, which the relay and the tests read in place of the midnight-indexer. */
+  umbradbUrl: string;
   relayProofServer: string;
   userProofServer: string;
   /** The compiled test fixtures (the counter contract, Compact 0.36.1), with a node_modules link to the relay's. */
   fixturesDir: string;
-  /** Where the relay keeps its wallet state and the tests their logs. */
+  /** Where the tests keep their logs. */
   workDir: string;
 }
 
@@ -38,8 +38,7 @@ export function localnet(): TestEnv | undefined {
   if (e.TEST_NODE_URL) {
     return {
       nodeUrl: e.TEST_NODE_URL,
-      indexerHttp: e.TEST_INDEXER_HTTP!,
-      indexerWs: e.TEST_INDEXER_WS!,
+      umbradbUrl: e.TEST_UMBRADB_URL!,
       relayProofServer: e.TEST_RELAY_PROOF_SERVER!,
       userProofServer: e.TEST_USER_PROOF_SERVER!,
       ...dirs,
@@ -54,8 +53,7 @@ export function localnet(): TestEnv | undefined {
   };
   return {
     nodeUrl: `ws://127.0.0.1:${port('AA00083_NODE_PORT')}`,
-    indexerHttp: `http://127.0.0.1:${port('AA00083_INDEXER_PORT')}/api/v4/graphql`,
-    indexerWs: `ws://127.0.0.1:${port('AA00083_INDEXER_PORT')}/api/v4/graphql/ws`,
+    umbradbUrl: `http://127.0.0.1:${port('AA00083_UMBRADB_PORT')}`,
     relayProofServer: `http://127.0.0.1:${port('AA00083_PROOF_PORT')}`,
     userProofServer: `http://127.0.0.1:${port('AA00083_USER_PROOF_PORT')}`,
     ...dirs,

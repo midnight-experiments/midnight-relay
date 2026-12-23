@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src", "test/*.ts", "test/helpers/*.ts", "test/preprod/*.ts", "client"]
+  "include": ["src", "test/*.ts", "test/helpers/*.ts", "test/preprod/*.ts", "test/vendor/umbradb-provider/*.ts", "client"]
 }

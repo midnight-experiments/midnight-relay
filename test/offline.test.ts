@@ -1,18 +1,27 @@
-// Relay tests that need no chain: the configuration rules (loopback only, secrets, origins), the log redaction, the
-// decoding of the DUST roots the indexer reports, the fee policy and its settings, the refusal for the fee and the
-// fallback, and the node's answer to a refused transaction.
+// Relay tests that need no chain: the configuration rules (loopback only, secrets, origins, the settings this relay
+// does not read), the log redaction, where the relay may connect (no midnight-indexer), the fee policy and its
+// settings, the refusal for the fee and the fallback, and the node's answer to a refused transaction.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
 
-import { ScaleBigInt } from '@midnightntwrk/wallet-sdk-address-format';
 import { generateMnemonic, mnemonicToSeedSync } from '@scure/bip39';
 import { wordlist as english } from '@scure/bip39/wordlists/english.js';
 
-import { ConfigError, loadConfig, loopbackHost, originAllowed, parseEnvFile, parseOrigin, seedFromSecret } from '../src/config.ts';
+import {
+  ConfigError,
+  loadConfig,
+  loopbackHost,
+  nodeRpcUrlOf,
+  originAllowed,
+  parseEnvFile,
+  parseOrigin,
+  REMOVED_SETTINGS,
+  seedFromSecret,
+} from '../src/config.ts';
 import {
   declaredFee,
   declaresEnough,
@@ -29,17 +38,16 @@ import {
 } from '../src/fee-policy.ts';
 import { redact, registerSecret } from '../src/log.ts';
 import { nodeRefusal, refusalText } from '../src/node-refusal.ts';
-import { scaleCompactHex } from '../src/scale.ts';
-import { runRelayToExit } from './helpers/relay-process.ts';
+import { createServer, type Server } from 'node:http';
+import type { TestEnv } from './helpers/env.ts';
+import { runRelayToExit, startRelay } from './helpers/relay-process.ts';
 
 const BASE = {
   RELAY_MNEMONIC: '0000000000000000000000000000000000000000000000000000000000000001',
   RELAY_NETWORK_ID: 'undeployed',
   RELAY_NODE: 'ws://127.0.0.1:1',
-  RELAY_INDEXER_HTTP: 'http://127.0.0.1:1/api/v4/graphql',
-  RELAY_INDEXER_WS: 'ws://127.0.0.1:1/api/v4/graphql/ws',
+  RELAY_UMBRADB_URL: 'http://127.0.0.1:2',
   RELAY_PROOF_SERVER: 'http://127.0.0.1:1',
-  RELAY_STATE_DIR: '/nonexistent-relay-state',
 };
 
 describe('the relay listens on loopback only', () => {
@@ -49,12 +57,12 @@ describe('the relay listens on loopback only', () => {
     assert.equal(loopbackHost('localhost'), '127.0.0.1');
     assert.equal(loopbackHost('::1'), '::1');
   });
-  for (const host of ['0.0.0.0', '::', '192.168.100.82', '10.0.0.1', '127.0.0.2', 'example.com', '']) {
+  for (const host of ['0.0.0.0', '::', '192.168.1.10', '10.0.0.1', '127.0.0.2', 'example.com', '']) {
     it(`refuses ${JSON.stringify(host)}`, () => {
       assert.throws(() => loopbackHost(host), ConfigError);
     });
   }
-  for (const host of ['0.0.0.0', '192.168.100.82']) {
+  for (const host of ['0.0.0.0', '192.168.1.10']) {
     it(`the service exits with code 2 before binding when RELAY_HOST=${host}`, async () => {
       const { code, raw } = await runRelayToExit({ PATH: process.env.PATH ?? '', ...BASE, RELAY_HOST: host });
       assert.equal(code, 2);
@@ -88,36 +96,197 @@ describe('the relay mnemonic', () => {
       );
     }
   });
-  it('reads the mnemonic by name and RELAY_BLOCKFROST_PROJECT_ID from an env file, so a secrets file is never copied', () => {
+  it('reads the mnemonic by name from an env file, so a secrets file is never copied', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'relay-offline-'));
     const words = generateMnemonic(english, 256);
     const file = path.join(dir, 'secrets.env');
-    writeFileSync(
-      file,
-      `# test\nOTHER=1\nexport TEST_MNEMONIC="${words}"\nPSS_BLOCKFROST_PROJECT_ID=preprodSHAREDSHAREDSHARED0001\nRELAY_BLOCKFROST_PROJECT_ID=preprodTESTTESTTESTTESTTESTTESTTEST12\n`,
-    );
+    writeFileSync(file, `# test\nOTHER=1\nexport TEST_MNEMONIC="${words}"\nPSS_BLOCKFROST_PROJECT_ID=preprodSHAREDSHAREDSHARED0001\n`);
     const { RELAY_MNEMONIC: _drop, ...rest } = BASE;
     const cfg = loadConfig({ ...rest, RELAY_SECRETS_ENV_FILE: file, RELAY_MNEMONIC_VAR: 'TEST_MNEMONIC' });
     assert.deepEqual(cfg.seed, mnemonicToSeedSync(words, ''));
-    assert.equal(cfg.indexerHttpUrl, 'http://127.0.0.1:1/api/v4/graphql?project_id=preprodTESTTESTTESTTESTTESTTESTTEST12');
-    assert.equal(cfg.indexerWsUrl, 'ws://127.0.0.1:1/api/v4/graphql/ws?project_id=preprodTESTTESTTESTTESTTESTTESTTEST12');
-    assert.equal(redact('url https://x/preprodTESTTESTTESTTESTTESTTESTTEST12/graphql'), 'url https://x/[redacted]/graphql');
-  });
-  it('takes RELAY_BLOCKFROST_PROJECT_ID from the environment first, and only that setting', () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'relay-offline-'));
-    const file = path.join(dir, 'secrets.env');
-    writeFileSync(file, 'RELAY_BLOCKFROST_PROJECT_ID=preprodFROMFILEFROMFILE000001\n');
-    const cfg = loadConfig({ ...BASE, RELAY_SECRETS_ENV_FILE: file, RELAY_BLOCKFROST_PROJECT_ID: 'preprodFROMENVFROMENV0000001' });
-    assert.match(cfg.indexerHttpUrl, /\?project_id=preprodFROMENVFROMENV0000001$/);
-    // Without the setting the URLs are used as given (a localnet indexer).
-    assert.equal(loadConfig(BASE).indexerHttpUrl, BASE.RELAY_INDEXER_HTTP);
-    // A key inside the URL is refused: the relay's key comes from its own setting only.
-    assert.throws(() => loadConfig({ ...BASE, RELAY_INDEXER_HTTP: `${BASE.RELAY_INDEXER_HTTP}?project_id=preprodSHAREDSHARED0001` }), ConfigError);
-    assert.throws(() => loadConfig({ ...BASE, RELAY_BLOCKFROST_PROJECT_ID: 'has space in it' }), ConfigError);
   });
   it('parses env files with export, quotes and comments', () => {
     const m = parseEnvFile('# c\nA=1\nexport B="two words"\nC=\'x\'\n bad line\nD = 4\n');
     assert.deepEqual([...m.entries()], [['A', '1'], ['B', 'two words'], ['C', 'x'], ['D', '4']]);
+  });
+});
+
+describe('UmbraDB and the node', () => {
+  it('reads RELAY_UMBRADB_URL, without a trailing slash, and redacts it and its ws form in logs', () => {
+    const cfg = loadConfig({ ...BASE, RELAY_UMBRADB_URL: 'http://127.0.0.1:10620/' });
+    assert.equal(cfg.umbradbUrl, 'http://127.0.0.1:10620');
+    assert.equal(redact('GET http://127.0.0.1:10620/dust/manifest'), 'GET [redacted]/dust/manifest');
+    assert.equal(redact('socket ws://127.0.0.1:10620 closed'), 'socket [redacted] closed');
+  });
+  it('refuses a RELAY_UMBRADB_URL that is missing, not http(s), or carries credentials, a query or a fragment', () => {
+    const { RELAY_UMBRADB_URL: _drop, ...rest } = BASE;
+    assert.throws(() => loadConfig(rest), /RELAY_UMBRADB_URL is required/);
+    for (const bad of ['ws://127.0.0.1:2', 'http://u:p@127.0.0.1:2', 'http://127.0.0.1:2/?key=1', 'http://127.0.0.1:2/#x', 'nope']) {
+      assert.throws(() => loadConfig({ ...BASE, RELAY_UMBRADB_URL: bad }), ConfigError, bad);
+    }
+  });
+  it("gives the node's JSON-RPC over http(s) from RELAY_NODE", () => {
+    assert.equal(nodeRpcUrlOf('ws://127.0.0.1:9944/'), 'http://127.0.0.1:9944/');
+    assert.equal(nodeRpcUrlOf('wss://rpc.preprod.shielded.tools/'), 'https://rpc.preprod.shielded.tools/');
+    assert.equal(loadConfig(BASE).nodeRpcUrl, 'http://127.0.0.1:1/');
+  });
+});
+
+describe('settings this relay does not read', () => {
+  for (const name of REMOVED_SETTINGS) {
+    it(`refuses ${name} in the environment, naming it`, () => {
+      assert.throws(() => loadConfig({ ...BASE, [name]: 'x' }), (e: unknown) => e instanceof ConfigError && e.message.startsWith(`${name} is set in the environment`));
+    });
+    it(`refuses ${name} in the env file, naming it`, () => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'relay-offline-'));
+      const file = path.join(dir, 'secrets.env');
+      writeFileSync(file, `${name}=x\n`);
+      assert.throws(
+        () => loadConfig({ ...BASE, RELAY_SECRETS_ENV_FILE: file }),
+        (e: unknown) => e instanceof ConfigError && e.message.startsWith(`${name} is set in the env file`),
+      );
+    });
+  }
+  it('exits with code 2 before listening when one is set', async () => {
+    const { code, raw } = await runRelayToExit({ PATH: process.env.PATH ?? '', ...BASE, RELAY_STATE_DIR: '/tmp/relay' });
+    assert.equal(code, 2);
+    const line = JSON.parse(raw.at(-1)!);
+    assert.equal(line.msg, 'configuration refused');
+    assert.match(line.error, /RELAY_STATE_DIR/);
+    assert.ok(!raw.some((l) => /listening/.test(l)), 'it never listened');
+  });
+});
+
+/** A loopback HTTP server answering as `answer` says; resolves with it and its port. */
+async function fakeServer(answer: (method: string, path: string) => { status: number; body: unknown }): Promise<{ server: Server; port: number }> {
+  const server = createServer((req, res) => {
+    const { status, body } = answer(req.method ?? 'GET', (req.url ?? '/').split('?')[0]!);
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') throw new Error('no port');
+  return { server, port: addr.port };
+}
+
+describe('the start against UmbraDB', () => {
+  it('serves /status while UmbraDB is unreachable, answers 503 elsewhere, and connects to nothing but UmbraDB', async () => {
+    const env = { nodeUrl: 'ws://127.0.0.1:1', umbradbUrl: 'http://127.0.0.1:2', relayProofServer: 'http://127.0.0.1:1' } as TestEnv;
+    const relay = await startRelay({ env, seed: BASE.RELAY_MNEMONIC, waitSynced: false });
+    try {
+      const status = await relay.connectState('umbradb-unreachable');
+      assert.equal(status.synced, false);
+      assert.equal(status.umbradb.connect, 'umbradb-unreachable');
+      const res = await fetch(`${relay.url}/balance`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tx: '00' }) });
+      assert.equal(res.status, 400, 'a body that is not a transaction is refused before the wallet is asked');
+      const tx = await fetch(`${relay.url}/submit`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tx: 'ff'.repeat(4) }) });
+      assert.ok([400, 503].includes(tx.status));
+      assert.ok(relay.lines.some((l) => l.msg === 'UmbraDB connect failed; trying again' && l.code === 'umbradb-unreachable'));
+      assert.deepEqual(relay.connectionsOutside(), []);
+    } finally {
+      await relay.stop();
+    }
+  });
+
+  /**
+   * A fake UmbraDB and node on one port, answering what a local network's UmbraDB answered at block 0
+   * (fixtures/umbradb-start.json): the head at `protocolVersion`, the node's genesis the same unless `nodeGenesis` says
+   * otherwise, and the routes `served` names.
+   */
+  const recorded = JSON.parse(readFileSync(new URL('./fixtures/umbradb-start.json', import.meta.url), 'utf8')) as {
+    genesis: string;
+    block: { block: Record<string, unknown> };
+    parameters: Record<string, unknown>;
+    manifest: Record<string, unknown>;
+  };
+  async function startAgainst(o: { protocolVersion?: number; nodeGenesis?: string; served?: ('unshielded' | 'identifiers')[] }) {
+    const served = new Set(o.served ?? ['unshielded', 'identifiers']);
+    const protocolVersion = o.protocolVersion ?? 2001300;
+    const asked: string[] = [];
+    const { server, port } = await fakeServer((method, path) => {
+      if (method === 'POST') return { status: 200, body: { jsonrpc: '2.0', id: 1, result: `0x${o.nodeGenesis ?? recorded.genesis}` } };
+      asked.push(path);
+      if (path === '/chain/head')
+        return { status: 200, body: { height: '0', hash: `0x${recorded.genesis}`, blockTime: new Date().toISOString(), protocolVersion } };
+      if (path === '/chain/block') return { status: 200, body: recorded.block };
+      if (path === '/chain/parameters') return { status: 200, body: recorded.parameters };
+      // Before ledger 9, every route of mod-dust answers 503.
+      if (path === '/dust/manifest')
+        return protocolVersion < 2000000
+          ? { status: 503, body: { error: { code: 'not-ready', message: 'no Dust era yet' } } }
+          : { status: 200, body: recorded.manifest };
+      if (path === '/unshielded/changes' && served.has('unshielded')) return { status: 200, body: { height: '0', hash: `0x${recorded.genesis}`, outputs: [], nextCursor: null } };
+      if (path === '/chain/transaction')
+        return served.has('identifiers')
+          ? { status: 200, body: { transactions: [] } }
+          : { status: 400, body: { error: { code: 'identifiers-unavailable', message: 'core-tx-identifiers does not run' } } };
+      return { status: 404, body: { error: { code: 'not-found', message: 'no module API route answers this method and path' } } };
+    });
+    try {
+      const { code, raw, connections } = await runRelayToExit({
+        PATH: process.env.PATH ?? '',
+        ...BASE,
+        RELAY_NODE: `ws://127.0.0.1:${port}`,
+        RELAY_UMBRADB_URL: `http://127.0.0.1:${port}`,
+      });
+      const refused = raw.map((l) => { try { return JSON.parse(l); } catch { return {}; } }).find((l) => l.msg === 'UmbraDB refused: the relay stops');
+      // It asked the fake UmbraDB and node, and nothing else.
+      assert.deepEqual(connections.filter((c) => !(c.host === '127.0.0.1' && c.port === port)), []);
+      assert.ok(connections.length > 0);
+      return { code, raw, refused, asked };
+    } finally {
+      server.close();
+    }
+  }
+
+  it('exits with code 2 when UmbraDB and the node name two chains', async () => {
+    const { code, raw, refused } = await startAgainst({ nodeGenesis: '22'.repeat(32) });
+    assert.equal(code, 2);
+    assert.equal(refused?.code, 'wrong-chain');
+    assert.ok(raw.some((l) => /listening/.test(l)), 'the server listened first');
+  });
+
+  it("exits with code 2 when UmbraDB's chain is before ledger 9, where its Dust routes answer 503", async () => {
+    const { code, refused } = await startAgainst({ protocolVersion: 1000000 });
+    assert.equal(code, 2);
+    assert.equal(refused?.code, 'before-ledger-9');
+  });
+
+  for (const missing of ['unshielded', 'identifiers'] as const) {
+    it(`exits with code 2 when UmbraDB does not serve ${missing === 'unshielded' ? 'mod-unshielded' : 'core-tx-identifiers'}`, async () => {
+      const { code, refused, asked } = await startAgainst({ served: missing === 'unshielded' ? ['identifiers'] : ['unshielded'] });
+      assert.equal(code, 2);
+      assert.equal(refused?.code, 'module-not-served');
+      assert.match(refused.error, missing === 'unshielded' ? /unshielded/ : /identifier|core-tx-identifiers/, 'the refusal names the route');
+      assert.deepEqual(asked.filter((path) => path.startsWith('/shielded')), [], 'nothing shielded is asked');
+    });
+  }
+});
+
+describe('no midnight-indexer', () => {
+  const root = new URL('../', import.meta.url);
+  it('lists no indexer package in package.json', () => {
+    const pkg = JSON.parse(readFileSync(new URL('package.json', root), 'utf8')) as Record<string, Record<string, string> | undefined>;
+    const names = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.devDependencies ?? {})];
+    assert.deepEqual(names.filter((n) => /indexer/i.test(n)), []);
+  });
+  it("imports no indexer package from the relay's own code", () => {
+    const found: string[] = [];
+    let files = 0;
+    for (const dir of ['src', 'client', 'test', 'scripts']) {
+      for (const f of readdirSync(new URL(`${dir}/`, root), { recursive: true }) as string[]) {
+        if (!/\.(ts|mts|js|mjs)$/.test(f)) continue;
+        files++;
+        const text = readFileSync(new URL(`${dir}/${f}`, root), 'utf8');
+        for (const m of text.matchAll(/(?:from|import)\s*\(?\s*(['"])([^'"]+)\1|require\(\s*(['"])([^'"]+)\3\s*\)/g)) {
+          const spec = m[2] ?? m[4]!;
+          if (/indexer/i.test(spec)) found.push(`${dir}/${f}: ${spec}`);
+        }
+      }
+    }
+    assert.ok(files > 30, `read ${files} files`);
+    assert.deepEqual(found, []);
   });
 });
 
@@ -183,20 +352,6 @@ describe('origins and redaction', () => {
   it('requires a token of at least 16 characters', () => {
     assert.throws(() => loadConfig({ ...BASE, RELAY_TOKEN: 'short-token' }), ConfigError);
     assert.equal(loadConfig({ ...BASE, RELAY_TOKEN: 'a-token-of-twenty-chars' }).token, 'a-token-of-twenty-chars');
-  });
-});
-
-describe("the indexer's DUST roots (SCALE compact)", () => {
-  it('decodes what the wallet SDK encodes, in all four modes', () => {
-    const samples = [0n, 1n, 63n, 64n, 16_383n, 16_384n, 2n ** 30n - 1n, 2n ** 30n, 2n ** 255n - 19n, 2n ** 256n - 1n];
-    for (let i = 0; i < 50; i++) samples.push(BigInt(`0x${Buffer.from(globalThis.crypto.getRandomValues(new Uint8Array(32))).toString('hex')}`));
-    for (const n of samples) assert.equal(scaleCompactHex(ScaleBigInt.encode(n).toString('hex')), n);
-    // A root as the localnet indexer reported it (first byte 0x73: 32 little-endian bytes follow).
-    const root = '7300b28e665dcb2d28cafa851c5169d675e17d86d16d5333e74572a7241eebea0a';
-    assert.equal(ScaleBigInt.encode(scaleCompactHex(root)!).toString('hex'), root);
-  });
-  it('refuses text that is not a SCALE compact integer', () => {
-    for (const t of ['', 'zz', '7', '73', '7300', 'fc00', '0101ff', '02000000ff']) assert.equal(scaleCompactHex(t), undefined);
   });
 });
 
