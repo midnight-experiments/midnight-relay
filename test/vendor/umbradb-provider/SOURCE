@@ -11,6 +11,9 @@ commit a36fdfff07bb19e4ece746f87ff0aa3817acc44e, with these changes, which belon
   code for a parameter property.
 And one for Node.js here only: relative imports end in .ts, not .js.
 
+provider.ts and routes.ts also hold what commit 4252383bc9e27dd0905105a5b45c0f4649364d38 of that repository
+changes in them: a contract's state is read as bytes, as UmbraDB 0.20.0 answers it, or as JSON.
+
 It needs midnight-js-contracts and midnight-js-types from https://github.com/midnight-experiments/midnight-js (release
 v5.0.1-umbradb.1), where a finalized-transaction record's tx is optional.
 
@@ -23,7 +26,7 @@ c6144f7a94038b27ac1645091287fbb32155f6a077a977e1e14f23c7a719e459  ./index.ts
 7fb7182e85c1dd415c1161ad760c7c26dee6d81474e118c521b23e7e4a122d4c  ./ledger.ts
 aa4bd8cb9de2cea6f0927f67344ad6a00a8affe794585bb62654ae8f50d052a8  ./poll.ts
 75656b6b2003e2348b8291f9ba838d995f7e2178de7fd48593fbc08d5f42f335  ./positions.ts
-8e0e3e614df32d895490f44ed77784785b413b63098a29bdfe371efbee128f89  ./provider.ts
+e0dd66335fb9de4bce67cd9ef7214efeb14554db98e6323cfdf89487a7eefade  ./provider.ts
 8afdb2a4efc1196c599546ec8be4751504cc8d9f984236726ecd538a42a028ca  ./records.ts
-dc21d2f89429161d57e0e9d1012ecd742c16c27321ae72e94ca06d3224e90344  ./routes.ts
+9e00df5bef4b9cfb94e84be650d26fdb43d466469d2a39d68876096d29bb7ce2  ./routes.ts
 f1378e924ec96d122b6b0a2059e43a7007ce62de3caa59dbf7642a5538eaf2e1  ./streams.ts
