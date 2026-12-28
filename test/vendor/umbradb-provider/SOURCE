@@ -11,8 +11,8 @@ commit a36fdfff07bb19e4ece746f87ff0aa3817acc44e, with these changes, which belon
   code for a parameter property.
 And one for Node.js here only: relative imports end in .ts, not .js.
 
-The two patches in ../../../patches/ (with scripts/apply-patches.mjs) are copied from the same commit; they make a
-finalized-transaction record's tx optional in midnight-js 5.0.1.
+It needs midnight-js-contracts and midnight-js-types from https://github.com/midnight-experiments/midnight-js (release
+v5.0.1-umbradb.1), where a finalized-transaction record's tx is optional.
 
 SHA-256 of every file of the copy (shasum -a 256, from this folder):
 d6a794c1422b8d9e3b2067c383362ac42f02857b76a3875de382137187e8cbc5  ./era.ts
