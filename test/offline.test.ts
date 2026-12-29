@@ -274,7 +274,7 @@ describe('no midnight-indexer', () => {
   it("imports no indexer package from the relay's own code", () => {
     const found: string[] = [];
     let files = 0;
-    for (const dir of ['src', 'client', 'test', 'scripts']) {
+    for (const dir of ['src', 'client', 'test']) {
       for (const f of readdirSync(new URL(`${dir}/`, root), { recursive: true }) as string[]) {
         if (!/\.(ts|mts|js|mjs)$/.test(f)) continue;
         files++;

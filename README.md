@@ -162,15 +162,16 @@ At start the relay checks that the UmbraDB it reads serves, on the relay's netwo
   `mod-dust-generation-paths`): the wallet's DUST, by private sync.
 
 `mod-shielded` is not needed. The wallet's DUST and NIGHT are read through one package on top of the official wallet
-SDK, `@midnightntwrk/wallet-sdk-umbradb-sync`. It is not on npm yet: `package.json` names its file in a release of
-[umbra-midnight-wallet-poc](https://github.com/midnight-experiments/umbra-midnight-wallet-poc), where its source is, and
+SDK, `@midnightntwrk/wallet-sdk-umbradb-sync`. It is not on npm: `package.json` names its file in a release of
+[midnight-wallet](https://github.com/midnight-experiments/midnight-wallet), where its source is, and
 `package-lock.json` pins that file by its hash.
 
 ## Tests
 
-`npm test` applies the two midnight-js patches of `patches/` (they make a finalized-transaction record's `tx` optional,
-for the UmbraDB provider; `scripts/apply-patches.mjs`, also before `npm run typecheck`), then runs every
-`test/*.test.ts`, one file at a time, because the localnet suites share the genesis wallet.
+`npm test` runs every `test/*.test.ts`, one file at a time, because the localnet suites share the genesis wallet. The
+tests' clients take `midnight-js-contracts` and `midnight-js-types` from a release of
+[midnight-js](https://github.com/midnight-experiments/midnight-js), whose finalized-transaction record has an optional
+`tx`, as the UmbraDB provider needs; the other midnight-js packages come from npm.
 
 - Without a network: `test/offline.test.ts` covers loopback-only binding, the mnemonic forms, the env file, the
   settings the relay refuses, the UmbraDB URL, a start against an unreachable UmbraDB and against one on another chain,
