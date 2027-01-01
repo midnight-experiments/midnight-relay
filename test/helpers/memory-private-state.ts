@@ -1,4 +1,4 @@
-// An in-memory private state provider for tests: midnight-js 5.0.1's PrivateStateProvider surface without LevelDB (the
+// An in-memory private state provider for tests: midnight-js 6.0.0's PrivateStateProvider surface without LevelDB (the
 // level provider writes a database into the working directory). States are scoped with `forContract(address)`. Import
 // and export are not needed here.
 

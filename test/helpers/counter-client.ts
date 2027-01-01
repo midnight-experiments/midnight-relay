@@ -1,26 +1,26 @@
-// A client of the relay with no wallet (midnight-js 5.0.1, ledger-v9 1.0.2): it builds and proves transactions of the
-// counter contract (Compact 0.36.1) with the user's proof server and leaves balancing and submission to the relay
+// A client of the relay with no wallet (midnight-js 6.0.0, ledger-v9 1.0.2): it builds and proves transactions of the
+// counter contract (Compact 0.37.0) with the user's proof server and leaves balancing and submission to the relay
 // through client/relay-provider.ts. It reads the chain through the UmbraDB provider (test/vendor/umbradb-provider/),
 // which follows each submission by the id the relay returns.
 
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { CompiledContract } from '@midnight-ntwrk/compact-js';
+import { CompiledContract } from '@midnightntwrk/compact-js';
 import { ContractState } from '@midnight-ntwrk/compact-runtime';
 import {
   createUnprovenCallTx,
   createUnprovenDeployTx,
   deployContract,
-} from '@midnight-ntwrk/midnight-js-contracts';
-import { httpClientProofProvider } from '@midnight-ntwrk/midnight-js-http-client-proof-provider';
-import { NodeZkConfigProvider } from '@midnight-ntwrk/midnight-js-node-zk-config-provider';
+} from '@midnightntwrk/midnight-js-contracts';
+import { httpClientProofProvider } from '@midnightntwrk/midnight-js-http-client-proof-provider';
+import { NodeZkConfigProvider } from '@midnightntwrk/midnight-js-node-zk-config-provider';
 import {
   createLedger9MidnightProvider,
   createLedger9WalletProvider,
   type SerializedContractState,
-} from '@midnight-ntwrk/midnight-js-types';
-import { createMidnightProviders } from '@midnight-ntwrk/midnight-js-utils';
+} from '@midnightntwrk/midnight-js-types';
+import { createMidnightProviders } from '@midnightntwrk/midnight-js-utils';
 import * as ledger from '@midnightntwrk/ledger-v9';
 
 import { relaySubmitter, relayWalletProvider, type RelayOptions } from '../../client/relay-provider.ts';
