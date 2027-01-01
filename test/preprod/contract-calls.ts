@@ -1,5 +1,5 @@
-// Whether a network accepts a contract deploy and a contract call through a running relay: a Compact 0.36.1 counter
-// on the relay's test packages (midnight-js 5.0.1, ledger-v9 1.0.2; the fixture of test/relay.test.ts), deployed
+// Whether a network accepts a contract deploy and a contract call through a running relay: a Compact 0.37.0 counter
+// on the relay's test packages (midnight-js 6.0.0, ledger-v9 1.0.2; the fixture of test/relay.test.ts), deployed
 // through POST /balance and /submit, then, after the relay is restarted, one `increment` through POST /relay. No
 // midnight-indexer: the page side reads the chain through the UmbraDB provider, each transaction is recorded with
 // UmbraDB's outcome, block and block time, and its fee is the ledger's for its bytes from the node (`erasedFee`)
@@ -24,7 +24,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { createUnprovenCallTx, deployContract } from '@midnight-ntwrk/midnight-js-contracts';
+import { createUnprovenCallTx, deployContract } from '@midnightntwrk/midnight-js-contracts';
 
 import { counterModule, counterProviders } from '../helpers/counter-client.ts';
 import type { TestEnv } from '../helpers/env.ts';
@@ -122,7 +122,7 @@ save();
 const relay = { url: relayUrl, token };
 const { compiled } = await counterModule(env);
 const { providers, submitted } = await counterProviders(env, relay, env.userProofServer, networkId);
-const counter: Record<string, any> = { stack: 'Compact 0.36.1, midnight-js 5.0.1, ledger-v9 1.0.2', proofServer: env.userProofServer };
+const counter: Record<string, any> = { stack: 'Compact 0.37.0, midnight-js 6.0.0, ledger-v9 1.0.2', proofServer: env.userProofServer };
 results.counter = counter;
 
 say('counter: deploy (POST /balance, POST /submit)');

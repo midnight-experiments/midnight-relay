@@ -4,10 +4,10 @@
 //
 // Browser-safe: `fetch` only, no Node imports, no dependency. The page and the Node test scripts use it the same way.
 // It does not import midnight-js or the ledger: the caller passes the ledger's own deserializer for finalized
-// transactions and wraps the results with midnight-js 5.0.1's ledger-9 providers:
+// transactions and wraps the results with midnight-js 6.0.0's ledger-9 providers:
 //
 //   import * as ledger from '@midnightntwrk/ledger-v9';
-//   import { createLedger9MidnightProvider, createLedger9WalletProvider } from '@midnight-ntwrk/midnight-js-types';
+//   import { createLedger9MidnightProvider, createLedger9WalletProvider } from '@midnightntwrk/midnight-js-types';
 //   const relay = { url: 'http://127.0.0.1:<port>', token };
 //   const walletProvider = createLedger9WalletProvider(relayWalletProvider({
 //     ...relay,

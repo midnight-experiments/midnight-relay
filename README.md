@@ -6,7 +6,7 @@ proof server, signs, and submits the transaction. It never adds NIGHT or tokens,
 circuits: the user's proof server does that.
 
 It runs on wallet-sdk 2.0.1's packages: wallet-sdk-facade 5.0.1, dust-wallet 5.1.0 and ledger-v9 1.0.2. Its tests'
-clients are on the same line: midnight-js 5.0.1, compact-runtime 0.21.0 and contracts compiled with Compact 0.36.1
+clients are on the same line: midnight-js 6.0.0, compact-runtime 0.22.0 and contracts compiled with Compact 0.37.0
 (the counter fixture in `test/fixtures/`). Proof server 9.0.2 proves both the relay's DUST spends and the clients'
 circuits. The relay does not depend on any contract: it balances whatever proved transaction it is given.
 
@@ -182,7 +182,7 @@ tests' clients take `midnight-js-contracts` and `midnight-js-types` from a relea
   the two proof servers, the relay's and the user's. Give them the ports through `AA00083_RUN_ENV=<path to run.env>`.
   Inside a container on the compose network, use `TEST_NODE_URL`, `TEST_UMBRADB_URL`, `TEST_RELAY_PROOF_SERVER` and
   `TEST_USER_PROOF_SERVER`. Either way, `TEST_FIXTURES_DIR` must name the compiled counter
-  (`test/fixtures/counter.compact`, compiled with Compact 0.36.1); `TEST_WORK_DIR` (default: a `midnight-relay-tests`
+  (`test/fixtures/counter.compact`, compiled with Compact 0.37.0); `TEST_WORK_DIR` (default: a `midnight-relay-tests`
   directory in the system's temporary directory) holds the logs. Without a localnet, these suites are skipped.
   Every relay these suites start writes a log of its connection attempts (`test/helpers/connection-log.ts`), and each
   suite checks that none went anywhere but UmbraDB, the node and the relay's proof server.

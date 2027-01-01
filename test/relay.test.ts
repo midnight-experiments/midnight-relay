@@ -1,5 +1,5 @@
 // The relay on a localnet: user story 5's four scenarios, the status and log rules, CORS, a restart (a first sync each
-// time: no state file), the node's refusal in the answer, and a small Compact 0.36.1 contract deployed and called
+// time: no state file), the node's refusal in the answer, and a small Compact 0.37.0 contract deployed and called
 // through the relay. Every relay started here connects only to UmbraDB, the node and its proof server. Needs the
 // localnet of test/localnet/ (see its README) and the compiled counter; skipped without them.
 //
@@ -172,7 +172,7 @@ describe('the relay on the localnet', { skip }, () => {
     results.cors = { preflight: pre.status, otherOriginPreflight: otherPre.status, otherOriginGet: otherGet.status };
   });
 
-  it('a Compact 0.36.1 contract deployed through the two-step path (/balance, /submit)', async () => {
+  it('a Compact 0.37.0 contract deployed through the two-step path (/balance, /submit)', async () => {
     // midnight-js waits for the deploy through the UmbraDB provider, by the id the relay returned.
     const a = await client.deployCounter(env!, relayOpts);
     assert.equal(a.status, 'SucceedEntirely');

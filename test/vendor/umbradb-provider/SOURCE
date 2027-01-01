@@ -15,18 +15,18 @@ provider.ts and routes.ts also hold what commit 4252383bc9e27dd0905105a5b45c0f46
 changes in them: a contract's state is read as bytes, as UmbraDB 0.20.0 answers it, or as JSON.
 
 It needs midnight-js-contracts and midnight-js-types from https://github.com/midnight-experiments/midnight-js (release
-v5.0.1-umbradb.1), where a finalized-transaction record's tx is optional.
+v6.0.0-umbradb.1), where a finalized-transaction record's tx is optional.
 
 SHA-256 of every file of the copy (shasum -a 256, from this folder):
-d6a794c1422b8d9e3b2067c383362ac42f02857b76a3875de382137187e8cbc5  ./era.ts
+7da6d3a96709296037bed70f15996beea13cb9a2e624634bb07f9dceb85851a2  ./era.ts
 6e962e936c3761d18aabaa40434ea7eb32be060f228c03b0cb9afebcf99c7c87  ./errors.ts
-84ab00ea260816d9bd74ed238cb27c9e1ad86f2d96cc7ec7e12a23f10d2b3308  ./events.ts
+4a546c0c07b10f4f8d3ffddadcbfefb9ef44c0d06483f3965929f9fd5d3bf56a  ./events.ts
 441b306e3fc08b0916dcde6aacde65b759aff5d5e66647dcfdb5f1ee8bfc0c02  ./hex.ts
 c6144f7a94038b27ac1645091287fbb32155f6a077a977e1e14f23c7a719e459  ./index.ts
-7fb7182e85c1dd415c1161ad760c7c26dee6d81474e118c521b23e7e4a122d4c  ./ledger.ts
-aa4bd8cb9de2cea6f0927f67344ad6a00a8affe794585bb62654ae8f50d052a8  ./poll.ts
+b1d11d8f80bd8647d3b41a9e81c19c81a1a8c0913bbfacf7c1a0365343a54bc3  ./ledger.ts
+295367c792e018ce976b78e8cae0e0062283f37b17e52753e725205974a927af  ./poll.ts
 75656b6b2003e2348b8291f9ba838d995f7e2178de7fd48593fbc08d5f42f335  ./positions.ts
-e0dd66335fb9de4bce67cd9ef7214efeb14554db98e6323cfdf89487a7eefade  ./provider.ts
-8afdb2a4efc1196c599546ec8be4751504cc8d9f984236726ecd538a42a028ca  ./records.ts
-9e00df5bef4b9cfb94e84be650d26fdb43d466469d2a39d68876096d29bb7ce2  ./routes.ts
-f1378e924ec96d122b6b0a2059e43a7007ce62de3caa59dbf7642a5538eaf2e1  ./streams.ts
+aacd94494fdc0ac01da56dd225ca298f6f80afdd77c67d782c42a7d3496dc3fb  ./provider.ts
+1e13e2ade9dacd1db41c7834a7bfd320a06ef2e36814027bb81d3ef792ec265d  ./records.ts
+6492a7edf59d4eedc690b41ff765b5ace5c33f5ef804745c6b6c52997530026a  ./routes.ts
+bdaec7e59c177c24100a5e131e1f3af0683940f27a67c61876f33aa2cdc47b6c  ./streams.ts

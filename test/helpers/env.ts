@@ -12,7 +12,7 @@ export interface TestEnv {
   umbradbUrl: string;
   relayProofServer: string;
   userProofServer: string;
-  /** The compiled test fixtures (the counter contract, Compact 0.36.1), with a node_modules link to the relay's. */
+  /** The compiled test fixtures (the counter contract, Compact 0.37.0), with a node_modules link to the relay's. */
   fixturesDir: string;
   /** Where the tests keep their logs. */
   workDir: string;
