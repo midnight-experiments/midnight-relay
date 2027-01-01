@@ -248,6 +248,8 @@ export class RelayWallet {
   /** The Dust passes, for /status. */
   readonly #dust = { passes: 0, failedPasses: 0, lastPassHeight: 0, lastPassMs: 0, lastPassBlockTime: null as string | null, passesForSpends: 0 };
   #topicFrames = 0;
+  /** Since when the wallet is not synced; undefined while it is. */
+  #unsyncedSince: number | undefined;
   readonly startedAt = new Date();
   readonly feePolicy: FeePolicy;
   syncedAt: Date | undefined;
@@ -345,10 +347,12 @@ export class RelayWallet {
     });
     await facade.start({ shielded: keys[Roles.Zswap], unshielded: keys[Roles.NightExternal], dust: keys[Roles.Dust] });
     this.#keys = undefined;
+    this.#unsyncedSince = Date.now();
     this.#facade = facade;
     this.#subscription = facade.state().subscribe({
       next: (s) => {
         this.#latest = s;
+        this.#unsyncedSince = s.isSynced ? undefined : (this.#unsyncedSince ?? Date.now());
         if (s.isSynced && !this.syncedAt) {
           this.syncedAt = new Date();
           log('info', 'wallet synced', { ms: this.syncedAt.getTime() - this.startedAt.getTime() });
@@ -441,9 +445,20 @@ export class RelayWallet {
     };
   }
 
-  #requireSynced(): void {
-    if (!this.#facade) throw new RelayError(503, 'the relay wallet is not connected to UmbraDB yet', CONNECT_RETRY_SECONDS);
-    if (!this.isSynced) throw new RelayError(503, 'the relay wallet is not synced yet', 10);
+  /**
+   * Waits for the wallet to be synced. It is not while it reads Dust: at the start, and after each of its transactions,
+   * when it reads its change (6 to 8 s on Preprod). Gives up once it has been out of sync for the configured time, so
+   * that requests in the queue do not each wait that long while UmbraDB is down.
+   */
+  async #waitForSync(): Promise<void> {
+    void this.facade; // not built yet: 503 at once
+    const t0 = Date.now();
+    while (this.#unsyncedSince !== undefined) {
+      if (Date.now() >= this.#unsyncedSince + this.cfg.syncWaitMs) throw new RelayError(503, 'the relay wallet is not synced yet', 10);
+      await delay(100);
+    }
+    const ms = Date.now() - t0;
+    if (ms >= 100) log('info', 'waited for the wallet to sync', { ms });
   }
 
   /** Runs `fn` with the facade's `additionalFeeOverhead` set to `overhead`, and sets it back to 0. */
@@ -497,7 +512,7 @@ export class RelayWallet {
    */
   async balance(bytes: Uint8Array, askedTtl: Date | undefined, multiplierMilli = this.feePolicy.startMilli): Promise<BalanceResult> {
     parseTransaction(bytes, 'Unbound');
-    this.#requireSynced();
+    await this.#waitForSync();
     const passesBefore = this.#dust.passesForSpends;
     const t0 = Date.now();
     const ttl = ttlFor(askedTtl, this.cfg.txTtlMs);
@@ -618,13 +633,14 @@ export class RelayWallet {
   }
 
   /**
-   * Submits a finalized transaction. If the node refuses it for its fee and this relay balanced it, the same proved
-   * input is balanced again at the next multiplier (doubled, up to the cap; at most three times) and submitted; the
-   * user's proofs are not made again. Any other refusal is answered at once.
+   * Submits a finalized transaction, which needs no synced wallet: its DUST spend is already proved. If the node
+   * refuses it for its fee and this relay balanced it, the same proved input is balanced again at the next multiplier
+   * (doubled, up to the cap; at most three times) and submitted; the user's proofs are not made again. Any other
+   * refusal is answered at once.
    */
   async submit(bytes: Uint8Array, rid?: string): Promise<SubmitResult> {
     const posted = parseTransaction(bytes, 'Finalized');
-    this.#requireSynced();
+    void this.facade; // not built yet: 503 before the kept input is taken
     const kept = this.#take(posted.transactionHash());
     interface Candidate {
       tx: AnyLedgerTransaction;

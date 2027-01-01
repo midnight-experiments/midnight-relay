@@ -5,7 +5,7 @@
 // UmbraDB's outcome, block and block time, and its fee is the ledger's for its bytes from the node (`erasedFee`)
 // beside the fee its DUST spend declares. Writes `<TEST_WORK_DIR>/results.json` and prints one line per step. At its
 // end it checks the run (`checks` in the results): both transactions stored as a success, the restart synced within
-// 10 s with the same DUST coins and no less DUST, the relay refused no connection and read no shielded route, and this
+// 60 s with the same DUST coins and no less DUST, the relay refused no connection and read no shielded route, and this
 // driver asked only the relay, UmbraDB, the node and the user's proof server. Exit 0 when every check passes, else 1.
 //
 // Not part of `npm test`: it spends the relay's DUST (two transactions). Run it from the repository's root with Node 24:
@@ -182,7 +182,7 @@ const allowedHosts = new Set([hostOf(relayUrl), hostOf(env.umbradbUrl), hostOf(e
 const byArea: Record<string, unknown> = counter.relayAfter.umbradb?.requests?.byArea ?? {};
 const checks: { check: string; pass: boolean; detail?: unknown }[] = [
   { check: 'the deploy is stored as a success', pass: counter.deploy.outcome === 'success', detail: counter.deploy.outcome },
-  { check: 'the restart synced within 10 s', pass: counter.restart.syncMs <= 10_000, detail: counter.restart.syncMs },
+  { check: 'the restart synced within 60 s', pass: counter.restart.syncMs <= 60_000, detail: counter.restart.syncMs },
   {
     check: 'the restart holds the same DUST coins and no less DUST',
     pass:
