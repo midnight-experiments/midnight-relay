@@ -24,6 +24,8 @@ export interface RelayConfig {
   /** The relay's own proof server: proves the DUST spend the relay adds, never a user's circuit. */
   proofServerUrl: string;
   txTtlMs: number;
+  /** How long the wallet may take to sync before requests that balance get 503 instead of waiting for it. */
+  syncWaitMs: number;
   dustWaitMs: number;
   /** The fee every DUST spend declares: `RELAY_FEE_FLOOR_DUST`, `RELAY_FEE_MULTIPLIER`, `RELAY_FEE_MULTIPLIER_CAP`. */
   feePolicy: FeePolicy;
@@ -309,6 +311,7 @@ export function loadConfig(env: Env = process.env): RelayConfig {
     umbradbUrl: umbradb,
     proofServerUrl: httpUrl('RELAY_PROOF_SERVER', required(env, 'RELAY_PROOF_SERVER')),
     txTtlMs: intSetting(env, 'RELAY_TX_TTL_MS', 60_000, 15_000, 3_600_000),
+    syncWaitMs: intSetting(env, 'RELAY_SYNC_WAIT_MS', 60_000, 0, 600_000),
     dustWaitMs: intSetting(env, 'RELAY_DUST_WAIT_MS', 30_000, 0, 600_000),
     feePolicy: feePolicySettings(env),
     maxBodyBytes: intSetting(env, 'RELAY_MAX_BODY_BYTES', 8 * 1024 * 1024, 1024, 64 * 1024 * 1024),

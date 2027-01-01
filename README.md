@@ -50,7 +50,8 @@ All bodies are JSON. A transaction is hex-encoded bytes.
     `Custom error: 104`), or `kind` and `message` for a refusal on the transaction's status stream. `error` repeats
     the code and message. After refusals for the fee, `feeAttempts` lists each refused submission (`txHash`,
     `feeMultiplier`, `declaredFeeSpecks`, `node`).
-  - `503`: the wallet is not synced, or its DUST is still pending. The answer includes `Retry-After`.
+  - `503`: the wallet is not connected to UmbraDB, has been out of sync for longer than `RELAY_SYNC_WAIT_MS`, or its
+    DUST is still pending. The answer includes `Retry-After`.
 
 `client/relay-provider.ts` implements midnight-js's `walletProvider.balanceTx` and `midnightProvider.submitTx`
 with these routes. It has no dependencies; a project copies it into its own source. A change to the routes must
@@ -75,6 +76,7 @@ Environment variables:
 | `RELAY_TOKEN`, `RELAY_TOKEN_FILE` | none | A bearer token, at least 16 characters. When a token is set, every route requires it. |
 | `RELAY_CORS_ORIGINS` | none | Comma-separated page origins that may call the relay from a browser, for example `http://localhost:5173`. An entry `scheme://*.domain[:port]`, such as `https://*.umbradb.com`, allows every subdomain of the domain, at any depth, with that scheme and port, but not the domain itself. The domain needs two labels or more. |
 | `RELAY_TX_TTL_MS` | `60000` | The longest TTL of a DUST spend |
+| `RELAY_SYNC_WAIT_MS` | `60000` | How long the wallet may be out of sync before a request that needs its DUST (`/balance`, `/relay`) gets 503. Until then the request waits. |
 | `RELAY_DUST_WAIT_MS` | `30000` | How long a request waits for pending DUST before it gets 503 |
 | `RELAY_FEE_FLOOR_DUST` | `20` | The least fee a DUST spend declares, in DUST (0 or more, up to 15 decimals) |
 | `RELAY_FEE_MULTIPLIER` | `1.8` | `m` of the first balance: the fee declared is `max(floor, m × estimate)`. Above 0 and at most the cap, up to 3 decimals. A value below 1 makes the first submission short of the fee, which tests use to exercise the fallback; see [Fees](#fees) for what it can balance. |
@@ -85,10 +87,12 @@ The relay checks every setting at start and exits with code 2, naming the settin
 with code 2 when one of `RELAY_INDEXER_HTTP`, `RELAY_INDEXER_WS`, `RELAY_BLOCKFROST_PROJECT_ID`, `RELAY_STATE_DIR` or
 `RELAY_SAVE_INTERVAL_MS` is set, in the environment or in `RELAY_SECRETS_ENV_FILE`: it reads none of them.
 
-The relay listens at once and syncs in the background; until it is synced, the wallet routes answer 503 and the relay
-logs each part's position once a minute (`sync progress`). It keeps no wallet state on disk: every start syncs from
-nothing, which takes about 4 seconds on Preprod (one Dust pass and the wallet's NIGHT). While UmbraDB or the node
-cannot be reached, or UmbraDB answers what the relay cannot read, the relay tries again every 30 seconds
+The relay listens at once and syncs in the background. The wallet is not synced during the start, nor for a few seconds
+after each of its transactions, while it reads its change. `/balance` and `/relay` wait for it, up to
+`RELAY_SYNC_WAIT_MS`; `/submit` does not need it. While it is not synced, the relay logs each part's position once a
+minute (`sync progress`). It keeps no wallet state on disk: every start syncs from nothing (one Dust pass and the
+wallet's NIGHT), which takes 4 to 30 seconds on Preprod, depending on the connection to UmbraDB. While UmbraDB or the
+node cannot be reached, or UmbraDB answers what the relay cannot read, the relay tries again every 30 seconds
 (`umbradb.connect` in `/status` names the failure). It exits with code 2 when UmbraDB does not serve a module the
 relay needs, when UmbraDB and the node name two different chains, or when the chain is below ledger 9. Once synced, it
 follows UmbraDB's topics socket and runs a Dust pass on a new generation, before a spend that needs one, and about
